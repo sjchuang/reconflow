@@ -1,0 +1,57 @@
+# Pipeline configuration. Section names match the stage names in run.sh.
+
+keyframe:
+  max_frames: 2000
+  sample_stride: 8
+  max_match_ratio: 0.35
+  min_avg_motion: 20
+  # Minimum Laplacian variance for a frame to be accepted. Lower this if the
+  # keyframe stage rejects every frame on soft or heavily compressed footage.
+  min_blur_score: 80
+
+sfm:
+  window_size: 8
+  long_range_steps: "16,32"
+  quadratic: true
+  feature_conf: "superpoint_max"
+  matcher_conf: "superpoint+lightglue"
+  camera_model: ""
+  camera_params: ""
+
+render:
+  # 3dgut      3DGRUT rasterization (default)
+  # 3dgrt      3DGRUT OptiX ray tracing
+  # artifixer  refine with the ArtiFixer diffusion model, then distill a fresh
+  #            field from the refined frames and export that
+  algorithm: "3dgut"
+
+  # continue  reuse existing outputs; for artifixer this also hands the previous
+  #           render's 3DGRUT checkpoint over so the field is not retrained
+  # replace   recompute from the COLMAP dataset
+  mode: "continue"
+
+  export_usd_format: "nurec"
+
+  # Optional: override the 3DGRUT Hydra config picked from `algorithm`.
+  config_name: ""
+
+  artifixer:
+    # Anchor views sampled from the scene and handed to ArtiFixer.
+    anchor_count: 45
+    # 3DGRUT iterations for the reconstruction ArtiFixer prepares. Ignored in
+    # continue mode when a previous render checkpoint is reused.
+    reconstruction_steps: 10000
+    # 3DGRUT iterations for the ArtiFixer3D distillation (0 = ArtiFixer default).
+    distill_steps: 0
+    # Which views ArtiFixer refines: all_frames | val_frames | trajectory
+    render_trajectory: "all_frames"
+    # Inference pipeline: bidirectional | kv_cache
+    # ArtiFixer defaults to kv_cache, which holds every test frame in host RAM
+    # at once. At 1915x1077 that is ~25 MB/frame, and with the fp32 14B model
+    # already resident (~56 GB) a 1300-frame scene needs ~88 GB and gets
+    # OOM-killed on this 94 GB host. bidirectional bounds it to chunk_size
+    # frames per item (~9 GB observed).
+    inference_pipeline: "bidirectional"
+    bidirectional_chunk_size: 81
+    # Verify the checkpoint's sha256 as well as its size (slow: hashes ~63 GB).
+    verify_hash: false

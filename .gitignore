@@ -216,3 +216,26 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ---------------------------------------------------------------------------
+# Reconstruction pipeline
+# ---------------------------------------------------------------------------
+# Pipeline outputs: key frames, SfM workspaces, checkpoints, exported USD.
+outputs/
+runs/
+
+# Container HOME, JIT-compiled CUDA extensions, and the ~83 GB Hugging Face
+# model cache (Wan2.1, Qwen3-VL, MoGe) that ArtiFixer pulls.
+.cache/
+
+# ArtiFixer model checkpoint (~63 GB). Fetch with:
+#   ./install.sh --skip-build --fetch-checkpoint
+checkpoints/
+
+# Input footage.
+videos/
+testdata/
+
+# COLMAP writes glog files into the working directory if GLOG_logtostderr is unset.
+colmap.INFO
+colmap.*.log.*

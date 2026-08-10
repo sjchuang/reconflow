@@ -1,0 +1,13 @@
+[submodule "third_party/3dgrut"]
+	path = third_party/3dgrut
+	url = https://github.com/nv-tlabs/3dgrut.git
+	# install.sh applies the vGPU/camera patches in place; keep status quiet.
+	ignore = dirty
+[submodule "third_party/Hierarchical-Localization"]
+	path = third_party/Hierarchical-Localization
+	url = https://github.com/cvg/Hierarchical-Localization.git
+[submodule "third_party/ArtiFixer"]
+	path = third_party/ArtiFixer
+	url = https://github.com/nv-tlabs/ArtiFixer.git
+	# install.sh applies the vGPU/camera patches in place; keep status quiet.
+	ignore = dirty

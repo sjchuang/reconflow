@@ -1,0 +1,22 @@
+# @package _global_
+
+# Base reconstruction for ArtiFixer on a DENSE capture.
+#
+# ArtiFixer's prepare phase hardcodes apps/colmap_3dgut_sparse_mcmc, whose MCMC
+# strategy caps the field at 1M gaussians -- sized for the sparse-anchor regime.
+# On a dense capture that ceiling is well under what the views support (a direct
+# 3DGUT fit of the same 1350-view scene reaches ~3.8M), so the field ArtiFixer
+# refines from starts out blurrier than it needs to be.
+#
+# Stays in the sparse config family on purpose: base_gs_sparse defines
+# selected_indices_file, and render_3dgrut_colmap sets that key on the config
+# stored inside the checkpoint. A checkpoint trained from the non-sparse
+# apps/colmap_3dgut.yaml lacks the key and fails with
+# "Key 'selected_indices_file' is not in struct".
+
+defaults:
+  - colmap_3dgut_sparse_mcmc.yaml
+  - _self_
+
+strategy:
+  max_n_gaussians: 4000000

@@ -1,0 +1,21 @@
+# @package _global_
+
+# ArtiFixer3D distillation for DENSE captures.
+#
+# ArtiFixer's stock distillation config (colmap_3dgut_sparse_mcmc_lpips) is
+# tuned for sparse-view scenes: it overrides the strategy to MCMC, which caps
+# the field at max_n_gaussians: 1000000. On a densely captured scene that is a
+# hard ceiling well below what the scene supports -- a direct 3DGUT fit of the
+# same 1350-view capture grows to ~3.8M gaussians, so the distilled field ends
+# up with ~26% of the baseline's capacity and looks blurrier no matter how good
+# the refined frames are.
+#
+# Raise the cap to match the baseline's capacity so the comparison measures the
+# refinement rather than the ceiling.
+
+defaults:
+  - colmap_3dgut_sparse_mcmc_lpips.yaml
+  - _self_
+
+strategy:
+  max_n_gaussians: 4000000
