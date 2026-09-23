@@ -32,6 +32,34 @@ render:
 
   export_usd_format: "nurec"
 
+  # Post-processing trained alongside the radiance field and carried into the
+  # USD export.
+  #
+  #   ppisp           Physically-Plausible ISP: per-frame exposure, per-camera
+  #                   vignetting, per-frame colour correction and per-camera
+  #                   CRF, plus a controller CNN that predicts exposure and
+  #                   colour for novel views. The nurec export authors it as
+  #                   Omniverse SPG shaders, so an SPG-capable viewer
+  #                   (Omniverse Kit / RTX) reproduces the camera's look at
+  #                   render time. Also writes a report to render/ppisp_report.
+  #   linear-to-srgb  fixed linear->sRGB transfer, nothing learned.
+  #   null            no post-processing.
+  #
+  # Ignored by the artifixer algorithm: its vendored 3DGRUT fork predates the
+  # post_processing module, so there is nothing to train or export there.
+  post_processing:
+    method: "ppisp"
+
+    # Train the controller so novel views get predicted exposure and colour.
+    # With it off, novel views fall back to zero correction.
+    use_controller: true
+
+    # Trailing iterations of the training budget spent on distillation:
+    # Gaussians and PPISP parameters freeze and only the controller trains.
+    # 0 skips the distillation phase and activates the controller at 80% of
+    # training instead.
+    n_distillation_steps: 5000
+
   # Optional: override the 3DGRUT Hydra config picked from `algorithm`.
   config_name: ""
 

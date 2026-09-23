@@ -17,6 +17,15 @@ Modes:
                retrain the field from scratch
     replace    recompute from the COLMAP dataset
 
+Post-processing (3dgut/3dgrt only):
+    ppisp      Physically-Plausible ISP -- per-frame exposure, per-camera
+               vignetting and CRF, colour correction, plus a controller CNN
+               for novel views. Trained with the field and authored into the
+               USD as Omniverse SPG shaders. Default.
+    linear-to-srgb
+               fixed linear->sRGB transfer, nothing learned
+    null       no post-processing
+
 For 3dgut/3dgrt this is a thin wrapper around third_party/3dgrut/train.py.
 3DGRUT is driven by Hydra, so options are forwarded as `key=value` overrides;
 anything not covered by an explicit flag can be passed through after `--`.
@@ -38,8 +47,10 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import pickle
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 
@@ -61,6 +72,75 @@ def latest_checkpoint(output: Path) -> Path | None:
         reverse=True,
     )
     return candidates[0] if candidates else None
+
+
+class _Opaque:
+    """Stand-in for any non-builtin object inside a checkpoint's pickle.
+
+    Swallows construction and every form of state restoration pickle may
+    apply, so an object graph can be walked without importing torch,
+    omegaconf or ppisp.
+    """
+
+    def __new__(cls, *args, **kwargs):
+        return super().__new__(cls)
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __setstate__(self, state):
+        pass
+
+    def __setitem__(self, key, value):
+        pass
+
+    def append(self, item):
+        pass
+
+    def extend(self, items):
+        pass
+
+
+class _StructureUnpickler(pickle.Unpickler):
+    """Unpickler that recovers a checkpoint's dict structure and nothing else.
+
+    Every non-builtin class becomes _Opaque and every storage becomes None, so
+    the top-level keys come back without any tensor data being read. A plain
+    torch.load of a multi-GB checkpoint to test for one key is wasteful, and
+    grepping the raw pickle does not work: the embedded Hydra config carries
+    the literal string "post_processing" whether or not a module was trained.
+    """
+
+    def persistent_load(self, pid):
+        return None
+
+    def find_class(self, module, name):
+        if module in ("builtins", "collections", "collections.abc"):
+            return super().find_class(module, name)
+        return _Opaque
+
+
+def checkpoint_has_ppisp(checkpoint: Path) -> bool:
+    """True if `checkpoint` carries trained post-processing state.
+
+    Trainer.save_checkpoint only writes the "post_processing" key when a
+    post-processing module was active, so its presence is the evidence that
+    the run trained one.
+    """
+    try:
+        with zipfile.ZipFile(checkpoint) as archive:
+            index = next(n for n in archive.namelist() if n.endswith("data.pkl"))
+            with archive.open(index) as stream:
+                parameters = _StructureUnpickler(stream).load()
+        return isinstance(parameters, dict) and "post_processing" in parameters
+    except Exception:
+        # Any surprise in the archive layout: fall back to the real loader
+        # rather than guessing, since a wrong answer either blocks a valid
+        # resume or exports an untrained ISP.
+        import torch
+
+        parameters = torch.load(checkpoint, weights_only=False, map_location="cpu")
+        return "post_processing" in parameters
 
 
 def parse_args() -> tuple[argparse.Namespace, list[str]]:
@@ -110,6 +190,29 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
         default="nurec",
         choices=["standard", "nurec"],
         help="USD export format: 'nurec' for Omniverse, 'standard' for USDVol.",
+    )
+    parser.add_argument(
+        "--post-processing",
+        type=str,
+        default="ppisp",
+        choices=["ppisp", "linear-to-srgb", "null"],
+        help="Post-processing trained with the field and carried into the USD "
+             "export. 'ppisp' is the Physically-Plausible ISP (per-frame "
+             "exposure, per-camera vignetting and CRF, colour correction); "
+             "'null' disables post-processing. Ignored by --algorithm artifixer.",
+    )
+    parser.add_argument(
+        "--no-ppisp-controller",
+        action="store_true",
+        help="Train PPISP without the controller CNN. Novel views then get zero "
+             "exposure/colour correction instead of predicted values.",
+    )
+    parser.add_argument(
+        "--distillation-steps",
+        type=int,
+        default=5000,
+        help="Trailing iterations spent training only the PPISP controller, with "
+             "Gaussians and PPISP parameters frozen. 0 skips that phase.",
     )
     parser.add_argument(
         "--no-export-usd",
@@ -165,6 +268,11 @@ def run_artifixer(args, dataset: Path, output: Path, passthrough: list[str]) -> 
     # (scene prep, reconstruction, inference frames), which is what its skip
     # logic is built for. Pass --resume explicitly to override, but only with a
     # checkpoint trained by the fork.
+    if args.post_processing != "null":
+        print(f"[render] note: post-processing '{args.post_processing}' is not "
+              "available under algorithm 'artifixer' — its vendored 3DGRUT fork "
+              "predates the post_processing module. Continuing without it.")
+
     if args.resume is not None:
         print(f"[render] artifixer base checkpoint (must be fork-trained): {args.resume}")
         cmd += ["--base-checkpoint", str(args.resume.resolve())]
@@ -225,12 +333,40 @@ def main() -> int:
         cmd.append("export_usd.enabled=true")
         cmd.append(f"export_usd.format={args.usd_format}")
 
+    ppisp = args.post_processing == "ppisp"
+    cmd.append(f"post_processing.method={args.post_processing}")
+    if ppisp:
+        cmd.append(f"post_processing.use_controller={str(not args.no_ppisp_controller).lower()}")
+        cmd.append(f"post_processing.n_distillation_steps={args.distillation_steps}")
+
     resume = args.resume
     if resume is None and args.mode == "continue":
         # Pick up where a previous run of this algorithm left off.
         resume = latest_checkpoint(output)
         if resume is not None:
             print(f"[render] mode=continue: resuming from {resume}")
+    # PPISP cannot be bolted onto a field that has already finished training.
+    # Its optimizer and controller schedules are keyed to the whole
+    # n_iterations budget — the controller only activates once PPISP itself has
+    # taken `n_iterations - n_distillation_steps` steps — and a resume restores
+    # no PPISP state from a checkpoint that never had any. Resuming a finished
+    # non-PPISP run would therefore train PPISP for few or zero steps and
+    # export untrained ISP parameters (and untrained controller weights) into
+    # the USD, which looks worse than exporting none at all.
+    if resume is not None and ppisp and not checkpoint_has_ppisp(resume):
+        print(
+            f"Error: {resume} was trained without PPISP, so it cannot be resumed "
+            "with\npost_processing.method=ppisp — the ISP would be exported "
+            "untrained.\n\nPick one:\n"
+            "  - render.mode: replace                     train this scene from "
+            "scratch with PPISP\n"
+            "  - render.post_processing.method: null      keep resuming, no PPISP\n"
+            "  - --output <fresh dir>                     leave the existing run "
+            "alone",
+            file=sys.stderr,
+        )
+        return 1
+
     if resume is not None:
         cmd.append(f"resume={resume.resolve()}")
 
@@ -250,6 +386,11 @@ def main() -> int:
     print(f"Mode         : {args.mode}")
     print(f"Config       : {config_name}")
     print(f"USD export   : {'disabled' if args.no_export_usd else args.usd_format}")
+    if ppisp:
+        controller = "off" if args.no_ppisp_controller else f"on, distill {args.distillation_steps}"
+        print(f"Post-proc    : ppisp (controller {controller})")
+    else:
+        print(f"Post-proc    : {args.post_processing}")
     print("===========================")
     print("")
     print("[RUN]", " ".join(cmd))

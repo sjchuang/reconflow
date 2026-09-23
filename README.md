@@ -55,7 +55,7 @@ git submodule update --init --recursive
 ```
 
 Not in git: `outputs/`, `.cache/` (~83 GB of Hugging Face models),
-`checkpoints/` (~63 GB ArtiFixer weights), `videos/`.
+`checkpoints/` (~63 GB ArtiFixer weights), `data/`, `videos/`.
 
 ## Run
 
@@ -89,6 +89,7 @@ Results land in `<output>/render/<dataset>-<timestamp>/`:
 ckpt_last.pt              trained model
 export_last_nurec.usdz    exported USD
 metrics.json              PSNR / SSIM / LPIPS
+ppisp_report/             per-camera post-processing report (PPISP only)
 ```
 
 ## Render algorithms
@@ -110,6 +111,44 @@ outputs, `replace` recomputes from the COLMAP dataset.
 *degrades* the result — see [Findings](#findings). ArtiFixer earns its keep on
 **sparse captures** (tens of views) or **extrapolated viewpoints** off the camera
 path, where the views it synthesizes genuinely do not exist.
+
+### Post-processing (PPISP)
+
+`render.post_processing.method` defaults to `ppisp` — the Physically-Plausible
+ISP, trained jointly with the field: per-frame exposure, per-camera vignetting
+and CRF, per-frame colour correction, plus a controller CNN that predicts
+exposure and colour for novel views. The `nurec` export authors it as Omniverse
+SPG shader prims on every RenderProduct, so an SPG-capable viewer (Omniverse
+Kit / RTX) reproduces the capture's look at render time; other USD viewers
+ignore the prims and see the uncorrected field. A per-camera report lands in
+`ppisp_report/` inside the run directory, alongside the checkpoint and the USD.
+
+The last `n_distillation_steps` iterations (default 5000 of `n_iterations`,
+itself 30000 by default) freeze the Gaussians and the PPISP parameters and train
+only the controller. Set it to `0` to drop that phase and let the controller
+train alongside everything else from 80% of the budget onward. Set
+`use_controller: false` to skip the controller entirely — novel views then get
+zero correction rather than predicted values.
+
+Set `method: null` for the previous behaviour (no post-processing);
+`linear-to-srgb` is a fixed transfer with nothing learned.
+
+Two limits worth knowing:
+
+- **PPISP cannot be added to a finished run.** Its optimizer and controller
+  schedules span the whole `n_iterations` budget — the controller activates only
+  after PPISP itself has taken `n_iterations - n_distillation_steps` steps — and
+  a resume restores no PPISP state from a checkpoint that never had any. So
+  `mode: continue` on a pre-PPISP checkpoint is refused rather than exporting an
+  untrained ISP; use `mode: replace` or a fresh `--output`.
+- **`artifixer` does not support it.** Its vendored 3DGRUT fork predates the
+  `post_processing` module, so the setting is reported and ignored on that path.
+
+`spg-runtime` is the only integration mode reachable from this pipeline: the
+`nurec` exporter is constructed without config, so 3DGRUT's `export_usd.ppisp-*`
+keys (including `sh-optimized`, which bakes PPISP into the SH coefficients for
+non-SPG viewers) apply only to the standalone
+`python -m threedgrut.export.scripts.export_usd` CLI.
 
 ### ArtiFixer
 

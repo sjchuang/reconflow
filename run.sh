@@ -262,6 +262,12 @@ print(f"RENDER_MODE='{rd.get('mode', 'continue')}'")
 print(f"RENDER_CONFIG='{rd.get('config_name', '') or ''}'")
 print(f"RENDER_USD_FORMAT='{rd.get('export_usd_format', 'nurec')}'")
 
+pp = rd.get("post_processing", {}) or {}
+pp_method = pp.get("method", "ppisp")
+print(f"RENDER_PP_METHOD='{'null' if pp_method is None else pp_method}'")
+print(f"RENDER_PP_CONTROLLER={str(pp.get('use_controller', True)).lower()}")
+print(f"RENDER_PP_DISTILL_STEPS={pp.get('n_distillation_steps', 5000)}")
+
 print(f"AF_ANCHOR_COUNT={af.get('anchor_count', 45)}")
 print(f"AF_RECON_STEPS={af.get('reconstruction_steps', 10000)}")
 print(f"AF_DISTILL_STEPS={af.get('distill_steps', 0)}")
@@ -283,6 +289,11 @@ esac
 case "$RENDER_MODE" in
   continue|replace) ;;
   *) echo "Error: unknown mode '$RENDER_MODE' (continue|replace)." >&2; exit 1 ;;
+esac
+case "$RENDER_PP_METHOD" in
+  ppisp|linear-to-srgb|null) ;;
+  *) echo "Error: unknown render.post_processing.method '$RENDER_PP_METHOD'" \
+          "(ppisp|linear-to-srgb|null)." >&2; exit 1 ;;
 esac
 
 IMAGES_DIR="$OUTPUT/images"
@@ -375,14 +386,18 @@ stage_render() {
     exit 1
   fi
 
-  banner "[render] $UNDISTORTED_DIR -> $RENDER_DIR  (algorithm=$RENDER_ALGORITHM, mode=$RENDER_MODE)"
+  banner "[render] $UNDISTORTED_DIR -> $RENDER_DIR  (algorithm=$RENDER_ALGORITHM, mode=$RENDER_MODE, post-processing=$RENDER_PP_METHOD)"
 
   local cmd=(python3 src/render.py
     --dataset "$UNDISTORTED_DIR"
     --output "$RENDER_DIR"
     --algorithm "$RENDER_ALGORITHM"
     --mode "$RENDER_MODE"
-    --usd-format "$RENDER_USD_FORMAT")
+    --usd-format "$RENDER_USD_FORMAT"
+    --post-processing "$RENDER_PP_METHOD"
+    --distillation-steps "$RENDER_PP_DISTILL_STEPS")
+
+  [[ "$RENDER_PP_CONTROLLER" == "true" ]] || cmd+=(--no-ppisp-controller)
 
   # Only override the per-algorithm default when the config sets one.
   [[ -n "$RENDER_CONFIG" ]] && cmd+=(--config-name "$RENDER_CONFIG")

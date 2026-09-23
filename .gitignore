@@ -233,6 +233,7 @@ runs/
 checkpoints/
 
 # Input footage.
+data/
 videos/
 testdata/
 
