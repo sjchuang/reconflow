@@ -18,7 +18,7 @@ Usage:
     python3 src/compare_renders.py \\
         --gt outputs/cpc_8f/sfm/undistorted/images \\
         --renders baseline=outputs/.../ours_30000/renders \\
-        --renders artifixer3d=outputs/.../ours_30000/renders \\
+        --renders 3dgrt=outputs/.../ours_30000/renders \\
         --limit 100
 """
 

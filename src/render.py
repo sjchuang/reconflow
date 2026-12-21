@@ -8,16 +8,12 @@ radiance field and export it to USD.
 Algorithms:
     3dgut      3DGRUT rasterization       (default)
     3dgrt      3DGRUT OptiX ray tracing
-    artifixer  refine with the ArtiFixer diffusion model, then distill a fresh
-               field from the refined frames (ArtiFixer3D) and export that
 
 Modes:
-    continue   reuse existing outputs; for artifixer this also hands the
-               previous run's 3DGRUT checkpoint to ArtiFixer so it does not
-               retrain the field from scratch
+    continue   resume from the latest checkpoint under --output
     replace    recompute from the COLMAP dataset
 
-Post-processing (3dgut/3dgrt only):
+Post-processing:
     ppisp      Physically-Plausible ISP -- per-frame exposure, per-camera
                vignetting and CRF, colour correction, plus a controller CNN
                for novel views. Trained with the field and authored into the
@@ -26,22 +22,15 @@ Post-processing (3dgut/3dgrt only):
                fixed linear->sRGB transfer, nothing learned
     null       no post-processing
 
-For 3dgut/3dgrt this is a thin wrapper around third_party/3dgrut/train.py.
-3DGRUT is driven by Hydra, so options are forwarded as `key=value` overrides;
-anything not covered by an explicit flag can be passed through after `--`.
-The artifixer algorithm is delegated to src/artifixer.py.
+This is a thin wrapper around third_party/3dgrut/train.py. 3DGRUT is driven by
+Hydra, so options are forwarded as `key=value` overrides; anything not covered
+by an explicit flag can be passed through after `--`.
 
-Examples:
+Example:
     python3 src/render.py \
         --dataset runs/clip/sfm/undistorted \
         --output runs/clip/render \
         --algorithm 3dgut
-
-    # refine an existing render with ArtiFixer, reusing its checkpoint
-    python3 src/render.py \
-        --dataset runs/clip/sfm/undistorted \
-        --output runs/clip/render \
-        --algorithm artifixer --mode continue
 """
 
 from __future__ import annotations
@@ -56,7 +45,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TRAIN_SCRIPT = REPO_ROOT / "third_party" / "3dgrut" / "train.py"
-ARTIFIXER_SCRIPT = Path(__file__).resolve().parent / "artifixer.py"
 
 ALGORITHM_CONFIGS = {
     "3dgut": "apps/colmap_3dgut.yaml",
@@ -165,9 +153,8 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
         "--algorithm",
         type=str,
         default="3dgut",
-        choices=["3dgut", "3dgrt", "artifixer"],
-        help="Rendering algorithm. 3dgut/3dgrt train 3DGRUT directly; artifixer "
-             "refines with the ArtiFixer diffusion model and distills the result.",
+        choices=["3dgut", "3dgrt"],
+        help="Rendering algorithm: 3dgut rasterizes, 3dgrt ray traces with OptiX.",
     )
     parser.add_argument(
         "--mode",
@@ -199,7 +186,7 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
         help="Post-processing trained with the field and carried into the USD "
              "export. 'ppisp' is the Physically-Plausible ISP (per-frame "
              "exposure, per-camera vignetting and CRF, colour correction); "
-             "'null' disables post-processing. Ignored by --algorithm artifixer.",
+             "'null' disables post-processing.",
     )
     parser.add_argument(
         "--no-ppisp-controller",
@@ -241,55 +228,6 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
     return parser.parse_known_args()
 
 
-def run_artifixer(args, dataset: Path, output: Path, passthrough: list[str]) -> int:
-    """Delegate to the ArtiFixer backend.
-
-    Kept in its own process because ArtiFixer must run against its vendored
-    3DGRUT fork rather than third_party/3dgrut, which means a different
-    PYTHONPATH than this stage was launched with.
-    """
-    cmd = [
-        sys.executable,
-        str(ARTIFIXER_SCRIPT),
-        "--dataset", str(dataset),
-        "--output", str(output),
-        "--mode", args.mode,
-        "--usd-format", args.usd_format,
-    ]
-
-    # Deliberately NOT reusing the 3dgut/3dgrt checkpoint here. ArtiFixer runs
-    # against its own 3DGRUT fork, and applies overrides such as
-    # `selected_indices_file` onto the config stored inside the checkpoint —
-    # a key that exists only in the fork's configs. Feeding it a checkpoint
-    # trained by third_party/3dgrut therefore dies in omegaconf with
-    # "Key 'selected_indices_file' is not in struct".
-    #
-    # In continue mode ArtiFixer instead resumes from its own prior artifacts
-    # (scene prep, reconstruction, inference frames), which is what its skip
-    # logic is built for. Pass --resume explicitly to override, but only with a
-    # checkpoint trained by the fork.
-    if args.post_processing != "null":
-        print(f"[render] note: post-processing '{args.post_processing}' is not "
-              "available under algorithm 'artifixer' — its vendored 3DGRUT fork "
-              "predates the post_processing module. Continuing without it.")
-
-    if args.resume is not None:
-        print(f"[render] artifixer base checkpoint (must be fork-trained): {args.resume}")
-        cmd += ["--base-checkpoint", str(args.resume.resolve())]
-
-    if args.n_iterations is not None:
-        cmd += ["--reconstruction-steps", str(args.n_iterations)]
-    if args.dry_run:
-        cmd.append("--dry-run")
-
-    if passthrough and passthrough[0] == "--":
-        passthrough = passthrough[1:]
-    cmd += passthrough
-
-    print("[RUN]", " ".join(cmd))
-    return subprocess.run(cmd).returncode
-
-
 def main() -> int:
     args, passthrough = parse_args()
 
@@ -312,9 +250,6 @@ def main() -> int:
 
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-
-    if args.algorithm == "artifixer":
-        return run_artifixer(args, dataset, output, passthrough)
 
     config_name = args.config_name or ALGORITHM_CONFIGS[args.algorithm]
 
@@ -361,7 +296,7 @@ def main() -> int:
             "  - render.mode: replace                     train this scene from "
             "scratch with PPISP\n"
             "  - render.post_processing.method: null      keep resuming, no PPISP\n"
-            "  - --output <fresh dir>                     leave the existing run "
+            "  - --project <fresh dir>                    leave the existing run "
             "alone",
             file=sys.stderr,
         )
@@ -386,11 +321,6 @@ def main() -> int:
     print(f"Mode         : {args.mode}")
     print(f"Config       : {config_name}")
     print(f"USD export   : {'disabled' if args.no_export_usd else args.usd_format}")
-    if ppisp:
-        controller = "off" if args.no_ppisp_controller else f"on, distill {args.distillation_steps}"
-        print(f"Post-proc    : ppisp (controller {controller})")
-    else:
-        print(f"Post-proc    : {args.post_processing}")
     print("===========================")
     print("")
     print("[RUN]", " ".join(cmd))

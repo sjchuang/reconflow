@@ -224,13 +224,8 @@ __marimo__/
 outputs/
 runs/
 
-# Container HOME, JIT-compiled CUDA extensions, and the ~83 GB Hugging Face
-# model cache (Wan2.1, Qwen3-VL, MoGe) that ArtiFixer pulls.
+# Container HOME and JIT-compiled CUDA extensions.
 .cache/
-
-# ArtiFixer model checkpoint (~63 GB). Fetch with:
-#   ./install.sh --skip-build --fetch-checkpoint
-checkpoints/
 
 # Input footage.
 data/

@@ -2,7 +2,7 @@
 #
 # Install the prerequisites for the reconstruction pipeline:
 #   1. fetch third-party sources into third_party/
-#   2. apply the 3DGRUT vGPU allocator patch
+#   2. apply the 3DGRUT patches
 #   3. build the Docker environment image
 #   4. verify the image and pre-build the CUDA/OptiX tracers
 #
@@ -11,15 +11,12 @@
 #   ./install.sh --no-cache          # rebuild the image from scratch
 #   ./install.sh --skip-build        # only refresh third_party/
 #   ./install.sh --skip-verify       # skip the GPU verification step
-#   ./install.sh --skip-artifixer    # omit ArtiFixer (no refine algorithm)
-#   ./install.sh --no-checkpoint     # do not inspect the ArtiFixer checkpoint
-#   ./install.sh --fetch-checkpoint  # download the ~63 GB checkpoint if absent
 
 set -Eeuo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IMAGE="${IMAGE:-reconstruction:cuda13}"
-BASE_IMAGE="${BASE_IMAGE:-artifixer:cuda13}"
+BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:25.04-py3}"
 COLMAP_TAG="${COLMAP_TAG:-4.1.1}"
 PYCOLMAP_VERSION="${PYCOLMAP_VERSION:-4.1.1}"
 BUILD_JOBS="${BUILD_JOBS:-$(nproc)}"
@@ -27,19 +24,13 @@ BUILD_JOBS="${BUILD_JOBS:-$(nproc)}"
 NO_CACHE=""
 SKIP_BUILD=0
 SKIP_VERIFY=0
-SKIP_ARTIFIXER=0
-CHECK_CHECKPOINT=1
-FETCH_CHECKPOINT=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-cache)          NO_CACHE="--no-cache"; shift ;;
     --skip-build)        SKIP_BUILD=1; shift ;;
     --skip-verify)       SKIP_VERIFY=1; shift ;;
-    --skip-artifixer)    SKIP_ARTIFIXER=1; CHECK_CHECKPOINT=0; shift ;;
-    --no-checkpoint)     CHECK_CHECKPOINT=0; shift ;;
-    --fetch-checkpoint)  FETCH_CHECKPOINT=1; shift ;;
-    -h|--help)           sed -n '2,20p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help)           sed -n '2,13p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *)                   echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
@@ -53,16 +44,9 @@ log "Fetching third-party sources"
 
 # Third-party sources are git submodules pinned to the revisions this pipeline
 # was validated against. Recursive is required: 3DGRUT needs optix-dev and
-# tiny-cuda-nn, ArtiFixer vendors its own 3DGRUT fork, and src/keyframe.py
-# resolves the SuperPoint/SuperGlue weights from
-# third_party/Hierarchical-Localization/third_party/SuperGluePretrainedNetwork.
+# tiny-cuda-nn, and src/keyframe.py resolves the SuperPoint/SuperGlue weights
+# from third_party/Hierarchical-Localization/third_party/SuperGluePretrainedNetwork.
 SUBMODULES=(third_party/3dgrut third_party/Hierarchical-Localization)
-if [[ "$SKIP_ARTIFIXER" -eq 1 ]]; then
-  echo "  skipping ArtiFixer (--skip-artifixer)"
-else
-  # ArtiFixer is only needed for the 'artifixer' render algorithm.
-  SUBMODULES+=(third_party/ArtiFixer)
-fi
 
 if [[ -d "$REPO_ROOT/.git" ]]; then
   git -C "$REPO_ROOT" submodule update --init --recursive "${SUBMODULES[@]}"
@@ -86,38 +70,18 @@ done
 # BVH/GAS/IAS buffers exclusively through the async API, so without this patch
 # training dies with a misleading cudaErrorIllegalAddress. The shim probes pool
 # support at runtime and is a no-op on hardware that supports pools.
-#
-# Both 3DGRUT trees need it: ours, and the fork ArtiFixer vendors.
 log "Applying 3DGRUT vGPU allocator patch"
 
-VGPU_TARGETS=("$REPO_ROOT/third_party/3dgrut")
-if [[ -d "$REPO_ROOT/third_party/ArtiFixer/thirdparty/3DGRUT-ArtiFixer" ]]; then
-  VGPU_TARGETS+=("$REPO_ROOT/third_party/ArtiFixer/thirdparty/3DGRUT-ArtiFixer")
-fi
-
-python3 "$REPO_ROOT/src/vgpu_patch.py" "${VGPU_TARGETS[@]}"
+python3 "$REPO_ROOT/src/vgpu_patch.py" "$REPO_ROOT/third_party/3dgrut"
 
 # ---------------------------------------------------------------------------
-# 2b. ArtiFixer duplicate-camera patch
+# 2b. 3DGRUT PPISP report patch
 # ---------------------------------------------------------------------------
-# ArtiFixer writes one COLMAP camera per view for the ArtiFixer3D distillation
-# input, all with identical intrinsics. 3DGRUT allocates ray tensors per camera
-# id (~50 MB per view at 1915x1077), so a 1350-view scene needs ~67 GB of pure
-# duplication and the distill phase is OOM-killed before it reaches the GPU.
-if [[ -d "$REPO_ROOT/third_party/ArtiFixer" ]]; then
-  log "Applying ArtiFixer duplicate-camera patch"
-  python3 "$REPO_ROOT/src/artifixer_patch.py" "$REPO_ROOT/third_party/ArtiFixer"
+# 3DGRUT writes a ppisp_report/ directory after every PPISP run and has no
+# config key to turn it off. PPISP is the default here, so switch it off.
+log "Applying 3DGRUT PPISP report patch"
 
-  # Extra 3DGRUT configs this pipeline adds. They live here rather than in the
-  # submodule so a fresh checkout keeps them: ArtiFixer's own configs cap the
-  # field at 1M gaussians, which is sized for sparse-anchor scenes and far
-  # below what a dense capture supports.
-  FORK_CONFIGS="$REPO_ROOT/third_party/ArtiFixer/thirdparty/3DGRUT-ArtiFixer/configs/apps"
-  if [[ -d "$FORK_CONFIGS" ]]; then
-    cp -f "$REPO_ROOT"/third_party/patches/configs/3DGRUT-ArtiFixer/*.yaml "$FORK_CONFIGS"/
-    echo "  installed $(ls "$REPO_ROOT"/third_party/patches/configs/3DGRUT-ArtiFixer/*.yaml | wc -l) extra 3DGRUT configs"
-  fi
-fi
+python3 "$REPO_ROOT/src/ppisp_report_patch.py" "$REPO_ROOT/third_party/3dgrut"
 
 # ---------------------------------------------------------------------------
 # 3. Docker image
@@ -126,12 +90,6 @@ if [[ "$SKIP_BUILD" -eq 1 ]]; then
   log "Skipping image build (--skip-build)"
 else
   log "Building $IMAGE from $BASE_IMAGE"
-
-  if ! docker image inspect "$BASE_IMAGE" >/dev/null 2>&1; then
-    echo "Error: base image '$BASE_IMAGE' not found locally." >&2
-    echo "Build or pull it first, or set BASE_IMAGE=<other>." >&2
-    exit 1
-  fi
 
   # The Dockerfile copies nothing, so the build context is just docker/.
   docker build $NO_CACHE \
@@ -152,7 +110,7 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "$SKIP_VERIFY" -eq 1 ]]; then
   log "Skipping verification (--skip-verify)"
-  log "Done. Run the pipeline with: ./run.sh all --video <path> --output <dir>"
+  log "Done. Run the pipeline with: ./run.sh all --video <path> --project <dir>"
   exit 0
 fi
 
@@ -190,36 +148,6 @@ test -f third_party/Hierarchical-Localization/third_party/SuperGluePretrainedNet
   && echo "SuperGlue weights: OK"
 '
 
-# ---------------------------------------------------------------------------
-# 4b. ArtiFixer checkpoint
-# ---------------------------------------------------------------------------
-# The release checkpoint is a ~63 GB single file, so a truncated download is
-# both easy to end up with and expensive to discover late. Inspect it here;
-# only download when explicitly asked, since 63 GB is not something to start
-# behind the user's back.
-if [[ "$CHECK_CHECKPOINT" -eq 1 ]]; then
-  log "Inspecting ArtiFixer checkpoint"
-
-  CKPT_ARGS=(--check)
-  [[ "$FETCH_CHECKPOINT" -eq 1 ]] && CKPT_ARGS=(--ensure)
-
-  if docker run --rm \
-      --user "$(id -u):$(id -g)" \
-      -v "$REPO_ROOT:$REPO_ROOT" -w "$REPO_ROOT" \
-      -e HOME="$REPO_ROOT/.cache/home" \
-      -e HF_HOME="${HF_HOME:-$REPO_ROOT/.cache/huggingface}" \
-      "$IMAGE" python3 src/checkpoints.py "${CKPT_ARGS[@]}"; then
-    :
-  else
-    echo ""
-    echo "  The ArtiFixer checkpoint is missing or invalid." >&2
-    echo "  The 3dgut and 3dgrt algorithms do not need it; only 'artifixer' does." >&2
-    echo "  Fetch it with:  ./install.sh --skip-build --fetch-checkpoint" >&2
-    echo "  (or:            ./run.sh render --output <dir> --algorithm artifixer," >&2
-    echo "                  which repairs it automatically before doing any work)" >&2
-  fi
-fi
-
 log "Pre-building 3DGRUT CUDA/OptiX extensions (first build takes a few minutes)"
 
 docker run --rm --gpus all \
@@ -242,4 +170,4 @@ setup_3dgrt(grt); print("3DGRT tracer: OK")
 setup_3dgut(gut); print("3DGUT tracer: OK")
 '
 
-log "Done. Run the pipeline with: ./run.sh all --video <path> --output <dir>"
+log "Done. Run the pipeline with: ./run.sh all --video <path> --project <dir>"

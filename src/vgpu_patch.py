@@ -16,9 +16,8 @@ it into every native translation unit. The probe happens at runtime inside the
 header, so on hardware that does support pools the real async API is used and
 behaviour is unchanged.
 
-Two different 3DGRUT trees need this — our own third_party/3dgrut and the
-3DGRUT-ArtiFixer fork vendored inside ArtiFixer — and they sit at different
-revisions, so this patches by structure rather than applying a git diff.
+This patches by structure rather than applying a git diff, so it survives
+moving the third_party/3dgrut submodule to another revision.
 
 Usage:
     python3 src/vgpu_patch.py third_party/3dgrut
@@ -96,8 +95,8 @@ def patch(root: Path) -> bool:
         raise RuntimeError(f"{jit} does not import os; cannot patch safely.")
 
     # Anchor on the flag lists that torch.utils.cpp_extension.load is called
-    # with. Both trees build them the same way; bail loudly if that changes so
-    # the failure is a clear error rather than a silently unpatched build.
+    # with; bail loudly if their shape changes so the failure is a clear error
+    # rather than a silently unpatched build.
     if CFLAGS_ANCHOR not in text:
         raise RuntimeError(
             f"Could not find the cflags block in {jit}.\n"

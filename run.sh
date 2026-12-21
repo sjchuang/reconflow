@@ -4,10 +4,13 @@
 # Every stage executes inside the Docker environment built by ./install.sh.
 #
 # Stages:
-#   keyframe   video            -> <output>/images/
-#   sfm        <output>/images/ -> <output>/sfm/undistorted/
-#   render     <output>/sfm/undistorted -> <output>/render/
+#   keyframe   video            -> <project>/images/
+#   sfm        <project>/images/ -> <project>/sfm/undistorted/
+#   render     <project>/sfm/undistorted -> <project>/render/
 #   all        keyframe + sfm + render (skips keyframe when --images is given)
+#
+# <project> is the directory given with --project. It holds everything a run
+# produces, and each stage looks there for the previous stage's result.
 
 set -Eeuo pipefail
 
@@ -29,28 +32,29 @@ Options:
   -v, --video PATH     Input video. Required by 'keyframe', and by 'all'
                        unless --images is given.
   -i, --images PATH    Existing image directory. Skips key frame extraction.
-  -o, --output PATH    Output project directory. Required.
+  -p, --project PATH   Project directory: every stage writes its results here
+                       and reads the previous stage's from here. Required.
   -c, --config PATH    Config file (default: ./config.yaml).
   -g, --gpu ID         GPU index to use (default: 0).
-  -a, --algorithm A    Render algorithm: 3dgut | 3dgrt | artifixer.
+  -a, --algorithm A    Render algorithm: 3dgut | 3dgrt.
                        Overrides render.algorithm in the config.
   -m, --mode M         Render mode: continue | replace.
                        Overrides render.mode in the config.
       --shell          Open an interactive shell in the environment instead.
   -h, --help           Show this message.
 
-Layout produced under --output:
+Layout produced under --project:
   images/              key frames (keyframe stage, or a copy of --images)
   sfm/                 HLoc workspace; sfm/undistorted is the COLMAP dataset
   render/              3DGRUT checkpoints, renders and exported USD
 
 Examples:
-  ./run.sh all      --video data/clip.mp4 --output runs/clip
-  ./run.sh all      --images data/frames  --output runs/frames
-  ./run.sh keyframe --video data/clip.mp4 --output runs/clip
-  ./run.sh sfm      --output runs/clip
-  ./run.sh render   --output runs/clip
-  ./run.sh render   --output runs/clip --algorithm artifixer --mode continue
+  ./run.sh all      --video data/clip.mp4 --project runs/clip
+  ./run.sh all      --images data/frames  --project runs/frames
+  ./run.sh keyframe --video data/clip.mp4 --project runs/clip
+  ./run.sh sfm      --project runs/clip
+  ./run.sh render   --project runs/clip
+  ./run.sh render   --project runs/clip --algorithm 3dgrt --mode replace
 EOF
   exit "${1:-1}"
 }
@@ -66,7 +70,7 @@ esac
 
 VIDEO=""
 IMAGES=""
-OUTPUT=""
+PROJECT=""
 CONFIG="$REPO_ROOT/config.yaml"
 GPU="0"
 ALGORITHM=""
@@ -77,7 +81,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -v|--video)   VIDEO="$2"; shift 2 ;;
     -i|--images)  IMAGES="$2"; shift 2 ;;
-    -o|--output)  OUTPUT="$2"; shift 2 ;;
+    -p|--project) PROJECT="$2"; shift 2 ;;
     -c|--config)  CONFIG="$2"; shift 2 ;;
     -g|--gpu)     GPU="$2"; shift 2 ;;
     -a|--algorithm) ALGORITHM="$2"; shift 2 ;;
@@ -96,8 +100,8 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ -z "$OUTPUT" && "$SHELL_MODE" -eq 0 ]]; then
-  echo "Error: --output is required." >&2
+if [[ -z "$PROJECT" && "$SHELL_MODE" -eq 0 ]]; then
+  echo "Error: --project is required." >&2
   usage 1
 fi
 
@@ -132,9 +136,9 @@ esac
 [[ -n "$VIDEO"  ]] && VIDEO="$(realpath "$VIDEO")"
 [[ -n "$IMAGES" ]] && IMAGES="$(realpath "$IMAGES")"
 CONFIG="$(realpath "$CONFIG")"
-if [[ -n "$OUTPUT" ]]; then
-  mkdir -p "$OUTPUT"
-  OUTPUT="$(realpath "$OUTPUT")"
+if [[ -n "$PROJECT" ]]; then
+  mkdir -p "$PROJECT"
+  PROJECT="$(realpath "$PROJECT")"
 fi
 
 # ---------------------------------------------------------------------------
@@ -159,30 +163,13 @@ add_mount() {
   MOUNTS+=(-v "$dir:$dir:$mode")
 }
 
-# Output first: if an input happens to share a directory with the output, the
+# Project first: if an input happens to share a directory with the project, the
 # read-write mount must win (add_mount keeps whichever was registered first).
 # The config is not mounted at all — it is parsed on the host and passed to the
 # stages as explicit flags.
-add_mount "$OUTPUT" rw
+add_mount "$PROJECT" rw
 add_mount "$VIDEO" ro
 add_mount "$IMAGES" ro
-
-# ArtiFixer pulls large base models (Wan2.1, Qwen3-VL, MoGe). They live in the
-# project at .cache/huggingface.
-#
-# Deliberately NOT honouring an ambient HF_HOME: this machine exports
-# HF_HOME=/data/hf_cache globally, which would silently bypass the in-project
-# cache and send downloads to a directory whose .locks/ is root-owned, failing
-# with EACCES. Override with RECON_HF_HOME when you actually mean to.
-HF_HOME_HOST="${RECON_HF_HOME:-$REPO_ROOT/.cache/huggingface}"
-mkdir -p "$HF_HOME_HOST"
-HF_HOME_HOST="$(realpath "$HF_HOME_HOST")"
-add_mount "$HF_HOME_HOST" rw
-
-if [[ -n "${HF_HOME:-}" && "$HF_HOME" != "$HF_HOME_HOST" ]]; then
-  echo "[run] ignoring ambient HF_HOME=$HF_HOME; using $HF_HOME_HOST" >&2
-  echo "[run] (set RECON_HF_HOME to point elsewhere)" >&2
-fi
 
 TTY_FLAGS=()
 [[ -t 0 && -t 1 ]] && TTY_FLAGS=(-it)
@@ -203,8 +190,6 @@ in_container() {
     -e TORCH_EXTENSIONS_DIR="$REPO_ROOT/.cache/torch_extensions" \
     -e PYTHONPATH="$REPO_ROOT/third_party/Hierarchical-Localization:$REPO_ROOT/third_party/3dgrut" \
     -e GLOG_logtostderr=1 \
-    -e HF_HOME="$HF_HOME_HOST" \
-    -e HUGGINGFACE_HUB_CACHE="$HF_HOME_HOST/hub" \
     "$IMAGE" "$@"
 }
 
@@ -218,8 +203,6 @@ if [[ "$SHELL_MODE" -eq 1 ]]; then
     -e TORCH_EXTENSIONS_DIR="$REPO_ROOT/.cache/torch_extensions" \
     -e PYTHONPATH="$REPO_ROOT/third_party/Hierarchical-Localization:$REPO_ROOT/third_party/3dgrut" \
     -e GLOG_logtostderr=1 \
-    -e HF_HOME="$HF_HOME_HOST" \
-    -e HUGGINGFACE_HUB_CACHE="$HF_HOME_HOST/hub" \
     "$IMAGE" bash
 fi
 
@@ -255,8 +238,6 @@ print(f"SFM_MATCHER_CONF='{sfm.get('matcher_conf', 'superpoint+lightglue')}'")
 print(f"SFM_CAMERA_MODEL='{sfm.get('camera_model', '')}'")
 print(f"SFM_CAMERA_PARAMS='{sfm.get('camera_params', '')}'")
 
-af = rd.get("artifixer", {}) or {}
-
 print(f"RENDER_ALGORITHM='{rd.get('algorithm', '3dgut')}'")
 print(f"RENDER_MODE='{rd.get('mode', 'continue')}'")
 print(f"RENDER_CONFIG='{rd.get('config_name', '') or ''}'")
@@ -267,14 +248,6 @@ pp_method = pp.get("method", "ppisp")
 print(f"RENDER_PP_METHOD='{'null' if pp_method is None else pp_method}'")
 print(f"RENDER_PP_CONTROLLER={str(pp.get('use_controller', True)).lower()}")
 print(f"RENDER_PP_DISTILL_STEPS={pp.get('n_distillation_steps', 5000)}")
-
-print(f"AF_ANCHOR_COUNT={af.get('anchor_count', 45)}")
-print(f"AF_RECON_STEPS={af.get('reconstruction_steps', 10000)}")
-print(f"AF_DISTILL_STEPS={af.get('distill_steps', 0)}")
-print(f"AF_RENDER_TRAJECTORY='{af.get('render_trajectory', 'all_frames')}'")
-print(f"AF_INFERENCE_PIPELINE='{af.get('inference_pipeline', 'bidirectional')}'")
-print(f"AF_CHUNK_SIZE={af.get('bidirectional_chunk_size', 81)}")
-print(f"AF_VERIFY_HASH={str(af.get('verify_hash', False)).lower()}")
 PY
 )"
 eval "$CFG_VARS"
@@ -283,8 +256,8 @@ eval "$CFG_VARS"
 [[ -n "$MODE" ]] && RENDER_MODE="$MODE"
 
 case "$RENDER_ALGORITHM" in
-  3dgut|3dgrt|artifixer) ;;
-  *) echo "Error: unknown algorithm '$RENDER_ALGORITHM' (3dgut|3dgrt|artifixer)." >&2; exit 1 ;;
+  3dgut|3dgrt) ;;
+  *) echo "Error: unknown algorithm '$RENDER_ALGORITHM' (3dgut|3dgrt)." >&2; exit 1 ;;
 esac
 case "$RENDER_MODE" in
   continue|replace) ;;
@@ -296,9 +269,9 @@ case "$RENDER_PP_METHOD" in
           "(ppisp|linear-to-srgb|null)." >&2; exit 1 ;;
 esac
 
-IMAGES_DIR="$OUTPUT/images"
-SFM_DIR="$OUTPUT/sfm"
-RENDER_DIR="$OUTPUT/render"
+IMAGES_DIR="$PROJECT/images"
+SFM_DIR="$PROJECT/sfm"
+RENDER_DIR="$PROJECT/render"
 UNDISTORTED_DIR="$SFM_DIR/undistorted"
 
 banner() {
@@ -386,7 +359,7 @@ stage_render() {
     exit 1
   fi
 
-  banner "[render] $UNDISTORTED_DIR -> $RENDER_DIR  (algorithm=$RENDER_ALGORITHM, mode=$RENDER_MODE, post-processing=$RENDER_PP_METHOD)"
+  banner "[render] $UNDISTORTED_DIR -> $RENDER_DIR  (algorithm=$RENDER_ALGORITHM, mode=$RENDER_MODE)"
 
   local cmd=(python3 src/render.py
     --dataset "$UNDISTORTED_DIR"
@@ -401,23 +374,6 @@ stage_render() {
 
   # Only override the per-algorithm default when the config sets one.
   [[ -n "$RENDER_CONFIG" ]] && cmd+=(--config-name "$RENDER_CONFIG")
-
-  if [[ "$RENDER_ALGORITHM" == "artifixer" ]]; then
-    if [[ ! -d "$REPO_ROOT/third_party/ArtiFixer" ]]; then
-      echo "Error: algorithm 'artifixer' needs third_party/ArtiFixer." >&2
-      echo "Run ./install.sh (without --skip-artifixer) to fetch it." >&2
-      exit 1
-    fi
-    # Forwarded to src/artifixer.py after the '--' separator.
-    cmd+=(--
-      --anchor-count "$AF_ANCHOR_COUNT"
-      --reconstruction-steps "$AF_RECON_STEPS"
-      --render-trajectory "$AF_RENDER_TRAJECTORY"
-      --inference-pipeline "$AF_INFERENCE_PIPELINE"
-      --bidirectional-chunk-size "$AF_CHUNK_SIZE")
-    [[ "$AF_DISTILL_STEPS" -gt 0 ]] && cmd+=(--distill-steps "$AF_DISTILL_STEPS")
-    [[ "$AF_VERIFY_HASH" == "true" ]] && cmd+=(--verify-hash)
-  fi
 
   in_container "${cmd[@]}"
 }
@@ -448,7 +404,7 @@ case "$STAGE" in
     ;;
 esac
 
-banner "Done. Outputs in $OUTPUT"
+banner "Done. Project: $PROJECT"
 echo "  images   : $IMAGES_DIR"
 echo "  sfm      : $UNDISTORTED_DIR"
 echo "  render   : $RENDER_DIR"

@@ -21,12 +21,9 @@ sfm:
 render:
   # 3dgut      3DGRUT rasterization (default)
   # 3dgrt      3DGRUT OptiX ray tracing
-  # artifixer  refine with the ArtiFixer diffusion model, then distill a fresh
-  #            field from the refined frames and export that
   algorithm: "3dgut"
 
-  # continue  reuse existing outputs; for artifixer this also hands the previous
-  #           render's 3DGRUT checkpoint over so the field is not retrained
+  # continue  resume from the latest checkpoint under <project>/render
   # replace   recompute from the COLMAP dataset
   mode: "continue"
 
@@ -41,12 +38,9 @@ render:
   #                   colour for novel views. The nurec export authors it as
   #                   Omniverse SPG shaders, so an SPG-capable viewer
   #                   (Omniverse Kit / RTX) reproduces the camera's look at
-  #                   render time. Also writes a report to render/ppisp_report.
+  #                   render time.
   #   linear-to-srgb  fixed linear->sRGB transfer, nothing learned.
   #   null            no post-processing.
-  #
-  # Ignored by the artifixer algorithm: its vendored 3DGRUT fork predates the
-  # post_processing module, so there is nothing to train or export there.
   post_processing:
     method: "ppisp"
 
@@ -62,24 +56,3 @@ render:
 
   # Optional: override the 3DGRUT Hydra config picked from `algorithm`.
   config_name: ""
-
-  artifixer:
-    # Anchor views sampled from the scene and handed to ArtiFixer.
-    anchor_count: 45
-    # 3DGRUT iterations for the reconstruction ArtiFixer prepares. Ignored in
-    # continue mode when a previous render checkpoint is reused.
-    reconstruction_steps: 10000
-    # 3DGRUT iterations for the ArtiFixer3D distillation (0 = ArtiFixer default).
-    distill_steps: 0
-    # Which views ArtiFixer refines: all_frames | val_frames | trajectory
-    render_trajectory: "all_frames"
-    # Inference pipeline: bidirectional | kv_cache
-    # ArtiFixer defaults to kv_cache, which holds every test frame in host RAM
-    # at once. At 1915x1077 that is ~25 MB/frame, and with the fp32 14B model
-    # already resident (~56 GB) a 1300-frame scene needs ~88 GB and gets
-    # OOM-killed on this 94 GB host. bidirectional bounds it to chunk_size
-    # frames per item (~9 GB observed).
-    inference_pipeline: "bidirectional"
-    bidirectional_chunk_size: 81
-    # Verify the checkpoint's sha256 as well as its size (slow: hashes ~63 GB).
-    verify_hash: false
