@@ -223,6 +223,7 @@ __marimo__/
 # Pipeline outputs: key frames, SfM workspaces, checkpoints, exported USD.
 outputs/
 runs/
+projects/
 
 # JIT-compiled CUDA extensions.
 .cache/
