@@ -25,8 +25,6 @@ Example:
 from __future__ import annotations
 
 import argparse
-import shutil
-import subprocess
 from pathlib import Path
 from typing import List, Sequence
 
@@ -127,7 +125,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--export-txt",
         action="store_true",
-        help="Export COLMAP TXT model if `colmap` is available in PATH."
+        help="Also export the sparse model in COLMAP TXT format."
     )
     parser.add_argument(
         "--no-undistort",
@@ -214,55 +212,29 @@ def write_pairs_video_sequence(
     return len(unique_pairs)
 
 
-def maybe_export_txt_model(sfm_dir: Path) -> None:
-    colmap_bin = shutil.which("colmap")
-    if colmap_bin is None:
-        print("[WARN] `colmap` not found in PATH. Skip TXT export.")
-        return
+def export_txt_model(sfm_dir: Path) -> None:
+    import pycolmap
 
     txt_dir = sfm_dir / "txt"
     txt_dir.mkdir(parents=True, exist_ok=True)
-
-    cmd = [
-        colmap_bin,
-        "model_converter",
-        "--input_path", str(sfm_dir),
-        "--output_path", str(txt_dir),
-        "--output_type", "TXT",
-    ]
-    print("")
-    print("[RUN]", " ".join(cmd))
-    print("")
-    result = subprocess.run(cmd)
-    if result.returncode != 0:
-        print("[WARN] model_converter failed. Sparse model still exists in binary format.")
-    else:
-        print(f"[OK] Exported TXT model to: {txt_dir}")
+    pycolmap.Reconstruction(str(sfm_dir)).write_text(str(txt_dir))
+    print(f"[OK] Exported TXT model to: {txt_dir}")
 
 
 def run_undistortion(image_dir: Path, sfm_dir: Path, output_dir: Path) -> None:
-    colmap_bin = shutil.which("colmap")
-    if colmap_bin is None:
-        print("[WARN] `colmap` not found in PATH. Skipping image undistortion.")
-        return
+    # pycolmap runs the same undistorter as `colmap image_undistorter`, so the
+    # pipeline does not need a COLMAP binary matching the pycolmap that wrote
+    # the sparse model.
+    import pycolmap
 
-    print("\n[INFO] Running COLMAP image_undistorter...")
+    print("\n[INFO] Undistorting images...")
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    cmd = [
-        colmap_bin,
-        "image_undistorter",
-        "--image_path", str(image_dir),
-        "--input_path", str(sfm_dir),
-        "--output_path", str(output_dir),
-        "--output_type", "COLMAP",
-    ]
-    
-    print("[RUN]", " ".join(cmd))
-    result = subprocess.run(cmd)
-    if result.returncode != 0:
-        print("[ERROR] colmap image_undistorter failed.")
-        return
+    pycolmap.undistort_images(
+        output_path=str(output_dir),
+        input_path=str(sfm_dir),
+        image_path=str(image_dir),
+        output_type="COLMAP",
+    )
 
     sparse_dir = output_dir / "sparse"
     sparse_0_dir = sparse_dir / "0"
@@ -414,7 +386,7 @@ def main() -> None:
     print("[OK] Sparse model   :", sfm_dir)
 
     if args.export_txt:
-        maybe_export_txt_model(sfm_dir)
+        export_txt_model(sfm_dir)
 
     if not args.no_undistort:
         undistorted_dir = workspace / "undistorted"

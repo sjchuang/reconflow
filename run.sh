@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Run the reconstruction pipeline, whole or one stage at a time.
-# Every stage executes inside the Docker environment built by ./install.sh.
+# Every stage runs in the Python environment ./install.sh creates in .venv.
 #
 # Stages:
 #   keyframe   video            -> <project>/images/
@@ -15,7 +15,7 @@
 set -Eeuo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-IMAGE="${IMAGE:-reconstruction:cuda13}"
+VENV="$REPO_ROOT/.venv"
 
 usage() {
   cat << 'EOF'
@@ -95,8 +95,8 @@ done
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
-if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-  echo "Error: image '$IMAGE' not found. Run ./install.sh first." >&2
+if [[ ! -x "$VENV/bin/python3" || ! -f "$VENV/reconflow.env" ]]; then
+  echo "Error: no Python environment at $VENV. Run ./install.sh first." >&2
   exit 1
 fi
 
@@ -142,74 +142,38 @@ if [[ -n "$PROJECT" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Container invocation
+# Environment
 # ---------------------------------------------------------------------------
-# Identity mounts: every host path appears at the same absolute path inside
-# the container, so paths behave exactly as they do on the host. Inputs living
-# outside the project get their own mount.
-mkdir -p "$REPO_ROOT/.cache/home" "$REPO_ROOT/.cache/torch_extensions"
+# install.sh records the CUDA toolkit it built against, so the tracers are
+# recompiled with the same one if their cache is ever cleared.
+source "$VENV/reconflow.env"
 
-MOUNTS=(-v "$REPO_ROOT:$REPO_ROOT")
-add_mount() {
-  local path="$1" mode="$2"
-  [[ -z "$path" ]] && return 0
-  # Skip anything already covered by the project mount.
-  [[ "$path" == "$REPO_ROOT"/* || "$path" == "$REPO_ROOT" ]] && return 0
-  local dir="$path"
-  [[ -f "$path" ]] && dir="$(dirname "$path")"
-  for existing in "${MOUNTS[@]}"; do
-    [[ "$existing" == "$dir:$dir"* ]] && return 0
-  done
-  MOUNTS+=(-v "$dir:$dir:$mode")
-}
+# slangc and ninja live in the venv's bin/; nvcc in the toolkit's.
+export PATH="$VENV/bin:$CUDA_HOME/bin:$PATH"
 
-# Project first: if an input happens to share a directory with the project, the
-# read-write mount must win (add_mount keeps whichever was registered first).
-# The config is not mounted at all — it is parsed on the host and passed to the
-# stages as explicit flags.
-add_mount "$PROJECT" rw
-add_mount "$VIDEO" ro
-add_mount "$IMAGES" ro
+# hloc and 3dgrut are used straight from their submodules. Set rather than
+# extended, so nothing from the caller's PYTHONPATH leaks into a run.
+export PYTHONPATH="$REPO_ROOT/third_party/Hierarchical-Localization:$REPO_ROOT/third_party/3dgrut"
 
-TTY_FLAGS=()
-[[ -t 0 && -t 1 ]] && TTY_FLAGS=(-it)
+# The JIT-compiled tracers are cached in the project, next to the tree they
+# were built from, which avoids a rebuild on every run.
+mkdir -p "$REPO_ROOT/.cache/torch_extensions"
+export TORCH_EXTENSIONS_DIR="$REPO_ROOT/.cache/torch_extensions"
 
-# HOME and the JIT extension cache live in the project: the container user has
-# no home of its own, and caching the compiled tracers avoids a rebuild on
-# every run.
-in_container() {
-  docker run --rm "${TTY_FLAGS[@]}" \
-    --gpus all \
-    --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
-    --shm-size=32g \
-    --user "$(id -u):$(id -g)" \
-    "${MOUNTS[@]}" \
-    -w "$REPO_ROOT" \
-    -e CUDA_VISIBLE_DEVICES="$GPU" \
-    -e HOME="$REPO_ROOT/.cache/home" \
-    -e TORCH_EXTENSIONS_DIR="$REPO_ROOT/.cache/torch_extensions" \
-    -e PYTHONPATH="$REPO_ROOT/third_party/Hierarchical-Localization:$REPO_ROOT/third_party/3dgrut" \
-    -e GLOG_logtostderr=1 \
-    "$IMAGE" "$@"
-}
+export CUDA_VISIBLE_DEVICES="$GPU"
+export GLOG_logtostderr=1
+
+cd "$REPO_ROOT"
 
 if [[ "$SHELL_MODE" -eq 1 ]]; then
-  exec docker run --rm -it \
-    --gpus all --ipc=host --shm-size=32g \
-    --user "$(id -u):$(id -g)" \
-    "${MOUNTS[@]}" -w "$REPO_ROOT" \
-    -e CUDA_VISIBLE_DEVICES="$GPU" \
-    -e HOME="$REPO_ROOT/.cache/home" \
-    -e TORCH_EXTENSIONS_DIR="$REPO_ROOT/.cache/torch_extensions" \
-    -e PYTHONPATH="$REPO_ROOT/third_party/Hierarchical-Localization:$REPO_ROOT/third_party/3dgrut" \
-    -e GLOG_logtostderr=1 \
-    "$IMAGE" bash
+  echo "[run] shell with the pipeline environment; exit to leave."
+  exec bash --init-file <(echo '[[ -f ~/.bashrc ]] && source ~/.bashrc; source "'"$VENV"'/bin/activate"')
 fi
 
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-# Parsed on the host so a bad config fails before any container starts.
+# Parsed up front so a bad config fails before any stage starts.
 CFG_VARS="$(python3 - "$CONFIG" << 'PY'
 import sys, yaml
 
@@ -286,7 +250,7 @@ banner() {
 # ---------------------------------------------------------------------------
 stage_keyframe() {
   banner "[keyframe] $VIDEO -> $IMAGES_DIR"
-  in_container python3 src/keyframe.py \
+  python3 src/keyframe.py \
     --video "$VIDEO" \
     --output "$IMAGES_DIR" \
     --max-frames "$KF_MAX_FRAMES" \
@@ -342,7 +306,7 @@ stage_sfm() {
   [[ -n "$SFM_CAMERA_MODEL"  && "$SFM_CAMERA_MODEL"  != "None" ]] && cmd+=(--camera-model "$SFM_CAMERA_MODEL")
   [[ -n "$SFM_CAMERA_PARAMS" && "$SFM_CAMERA_PARAMS" != "None" ]] && cmd+=(--camera-params "$SFM_CAMERA_PARAMS")
 
-  in_container "${cmd[@]}"
+  "${cmd[@]}"
 
   if [[ ! -d "$UNDISTORTED_DIR" ]]; then
     echo "Error: expected undistorted dataset at $UNDISTORTED_DIR but it is missing." >&2
@@ -375,7 +339,7 @@ stage_render() {
   # Only override the per-algorithm default when the config sets one.
   [[ -n "$RENDER_CONFIG" ]] && cmd+=(--config-name "$RENDER_CONFIG")
 
-  in_container "${cmd[@]}"
+  "${cmd[@]}"
 }
 
 # ---------------------------------------------------------------------------

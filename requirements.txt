@@ -1,0 +1,51 @@
+# Python environment for the pipeline. install.sh installs this into .venv.
+#
+# Not listed here, because install.sh handles them separately:
+#   - torch / torchvision, which come from the CUDA wheel index
+#   - ppisp / fused-ssim, which compile CUDA code against that torch
+#     (third_party/3dgrut/requirements_extra.txt)
+#
+# hloc and 3dgrut are not installed either: run.sh puts third_party/ on
+# PYTHONPATH. These are their dependencies (third_party/3dgrut/pyproject.toml,
+# third_party/Hierarchical-Localization/requirements.txt) and what src/ uses.
+# After moving a submodule, check its list against this one.
+
+# JIT compilation of the 3DGRUT tracers.
+setuptools==78.1.1
+ninja
+
+# hloc and 3dgrut are written against OpenCV 4.
+opencv-python>=4.12,<5
+
+# Pinned: the version the SfM stage was validated with.
+pycolmap==4.1.1
+
+numpy
+scipy
+matplotlib
+pillow
+tqdm
+h5py
+imageio
+kornia
+torchmetrics
+einops
+hydra-core
+omegaconf
+addict
+dataclasses_json
+fire
+msgpack
+rich
+plyfile
+scikit-learn
+tensorboard
+wandb
+piexif
+simplejpeg
+nvidia-ncore>=19.0.0
+usd-core>=26.5
+viser
+plotly
+gdown
+lightglue @ git+https://github.com/cvg/LightGlue

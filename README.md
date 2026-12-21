@@ -15,7 +15,8 @@ out, in three stages that can be run together or one at a time.
 `<project>` is the directory passed as `--project`: every stage writes its
 results there and reads the previous stage's from there.
 
-Everything runs inside a Docker container. Nothing is installed on the host.
+Everything runs in a Python virtual environment that `install.sh` creates in
+`.venv/`. Nothing is installed outside the project directory.
 
 ## Quick start
 
@@ -27,14 +28,21 @@ cd reconflow
 ```
 
 `install.sh` initialises the submodules (recursively) itself, so a plain clone
-is enough.
+is enough. The host has to provide:
+
+- **Python >= 3.11** with the `venv` module
+- **CUDA 13.0 toolkit** (`nvcc` on `PATH`, or `CUDA_HOME` set) and a C++
+  compiler — 3DGRUT compiles its tracers on the machine it runs on
+- an NVIDIA driver recent enough for CUDA 13; `3dgrt` also uses the OptiX
+  runtime that ships with the driver
 
 ## Layout
 
 ```
-├── install.sh              # init submodules, apply patches, build the Docker image
+├── install.sh              # init submodules, apply patches, create .venv
 ├── run.sh                  # run the pipeline, whole or one stage at a time
 ├── config.yaml             # per-stage settings
+├── requirements.txt        # Python dependencies installed into .venv
 ├── src/
 │   ├── keyframe.py         # stage 1
 │   ├── sfm.py              # stage 2
@@ -43,14 +51,13 @@ is enough.
 │   ├── ppisp_report_patch.py  # stop 3DGRUT writing ppisp_report/
 │   ├── compare_renders.py  # score renders against the real images
 │   └── hloc_matching.py    # debug tool: visualize matching between two images
-├── docker/Dockerfile       # environment image (no project code baked in)
 └── third_party/            # submodules, pinned to validated revisions
     ├── 3dgrut/                     # NVIDIA 3DGRUT
     ├── Hierarchical-Localization/  # HLoc (+ SuperGlue weights in its submodule)
     └── patches/                    # vGPU allocator shim header
 ```
 
-Not in git: `outputs/`, `.cache/`, `data/`, `videos/`.
+Not in git: `.venv/`, `outputs/`, `.cache/`, `data/`, `videos/`.
 
 ## Run
 
@@ -71,12 +78,8 @@ Not in git: `outputs/`, `.cache/`, `data/`, `videos/`.
 ```
 
 Options: `--video`, `--images`, `--project`, `--config`, `--gpu` (default `0`),
-`--algorithm`, `--mode`, `--shell` for an interactive shell. `./run.sh --help`
-for the full list.
-
-Host paths are mounted into the container at the *same* absolute path, so paths
-behave exactly as on the host, and inputs outside the project mount
-automatically. Stages run as the invoking user, so nothing is written as root.
+`--algorithm`, `--mode`, `--shell` for an interactive shell with the pipeline
+environment active. `./run.sh --help` for the full list.
 
 Results land in `<project>/render/<dataset>-<timestamp>/`:
 
@@ -148,30 +151,30 @@ are not comparable — check the overlap before ranking.
 
 ## Environment notes
 
-`docker/Dockerfile` builds the image from the public NGC PyTorch image
-(`nvcr.io/nvidia/pytorch:25.04-py3`, Ubuntu 24.04 / Python 3.12); nothing has to
-be built or pulled beforehand. Override it with `BASE_IMAGE=<image> ./install.sh`.
-On top of the base it installs:
+`install.sh` builds `.venv/` from three sources:
 
-- **CUDA 13.0 toolkit and `torch 2.11.0+cu130`**, replacing the base's CUDA 12
-  pair. 3DGRUT JIT-compiles its tracers with `nvcc` against the installed torch,
-  so the two have to match, and cu130 carries the sm_120 (Blackwell) kernels.
-- **`slangc`**, which 3DGUT shells out to for its Slang kernels.
-- **COLMAP 4.1.1**, built from source. `src/sfm.py` shells out to
-  `colmap image_undistorter`, and Ubuntu 24.04 only packages COLMAP 3.9.1,
-  which predates the `pycolmap >= 3.13` HLoc requires. Built statically with
-  CUDA/GUI/ONNX off, since only CPU paths are used.
-- **Python dependencies** of 3DGRUT and HLoc — `pycolmap`, `lightglue`,
-  `kornia`, `hydra-core`, `nvidia-ncore`, `usd-core`, `ppisp`, `fused-ssim`,
-  OpenCV with FFmpeg, and the rest listed in the Dockerfile.
+- **`torch 2.11.0+cu130`** from the PyTorch CUDA 13.0 wheel index. 3DGRUT
+  JIT-compiles its tracers with `nvcc` against the installed torch, so the
+  host toolkit has to be the same CUDA release; `install.sh` checks this and
+  stops if they differ. To use another release, set `TORCH_INDEX_URL` (and
+  `TORCH_VERSION` / `TORCHVISION_VERSION` if that index lacks the defaults).
+- **`requirements.txt`** — the dependencies of 3DGRUT and HLoc plus what `src/`
+  uses. `ppisp` and `fused-ssim` come from 3DGRUT's own
+  `requirements_extra.txt`, because they compile CUDA code against that torch.
+- **`slangc`**, which 3DGUT shells out to for its Slang kernels, unpacked into
+  the venv by 3DGRUT's `scripts/install_slangc.sh`.
 
-HLoc and 3DGRUT are *not* installed into the image — they are mounted from
-`third_party/` and put on `PYTHONPATH`, so the source stays editable. After
-moving the 3DGRUT submodule, check its `pyproject.toml` and
-`scripts/install_slangc.sh` against the Dockerfile.
+HLoc and 3DGRUT are *not* installed into the venv — `run.sh` puts their
+submodules on `PYTHONPATH`, so the source stays editable. After moving a
+submodule, check its dependency list against `requirements.txt`.
+
+No COLMAP binary is needed: reconstruction and undistortion both go through
+`pycolmap`.
 
 `tinycudann` and `kaolin` are omitted: the former is only reached by a lazy
 import for `*_nht` configs, the latter only by `threedgrut_playground`.
+
+`./install.sh --recreate` deletes `.venv/` and installs from scratch.
 
 ### vGPU limitations
 

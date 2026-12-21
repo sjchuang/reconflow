@@ -224,7 +224,7 @@ __marimo__/
 outputs/
 runs/
 
-# Container HOME and JIT-compiled CUDA extensions.
+# JIT-compiled CUDA extensions.
 .cache/
 
 # Input footage.
