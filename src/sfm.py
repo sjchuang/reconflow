@@ -6,7 +6,7 @@ Run HLoc sparse reconstruction from an ordered image folder using the Python API
 which avoids CLI wrapper inconsistencies across local HLoc versions.
 
 Pipeline:
-1. Build sequential pairs for video-derived frames
+1. Build image pairs: sequential (for video-derived frames) or exhaustive
 2. Extract local features
 3. Match local features
 4. Run reconstruction
@@ -25,6 +25,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import shutil
 from pathlib import Path
 from typing import List, Sequence
 
@@ -70,6 +71,16 @@ def parse_args() -> argparse.Namespace:
         help='Comma-separated camera parameters (e.g. "1000,1000,960,540" for PINHOLE fx,fy,cx,cy).'
     )
 
+    parser.add_argument(
+        "--pairing",
+        type=str,
+        default="sequential",
+        choices=["sequential", "exhaustive"],
+        help="sequential: pair each image with its neighbours in file order "
+             "(--window-size, --long-range-steps, --quadratic); for video frames. "
+             "exhaustive: pair every image with every other; for unordered image "
+             "sets and scenes that revisit places. Costs N*(N-1)/2 pairs."
+    )
     parser.add_argument(
         "--window-size",
         type=int,
@@ -212,6 +223,16 @@ def write_pairs_video_sequence(
     return len(unique_pairs)
 
 
+def write_pairs_exhaustive(image_names: Sequence[str], output_path: Path) -> int:
+    n = len(image_names)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "w") as f:
+        for i in range(n):
+            for j in range(i + 1, n):
+                f.write(f"{image_names[i]} {image_names[j]}\n")
+    return n * (n - 1) // 2
+
+
 def export_txt_model(sfm_dir: Path) -> None:
     import pycolmap
 
@@ -228,7 +249,10 @@ def run_undistortion(image_dir: Path, sfm_dir: Path, output_dir: Path) -> None:
     import pycolmap
 
     print("\n[INFO] Undistorting images...")
-    output_dir.mkdir(parents=True, exist_ok=True)
+    # Start clean: the model below is moved into sparse/0 only where no file
+    # exists yet, so leftovers from an earlier reconstruction would win.
+    shutil.rmtree(output_dir, ignore_errors=True)
+    output_dir.mkdir(parents=True)
     pycolmap.undistort_images(
         output_path=str(output_dir),
         input_path=str(sfm_dir),
@@ -274,7 +298,11 @@ def main() -> None:
 
     features_dir = workspace / "features"
     sfm_dir = workspace / "sfm_hloc"
-    pairs_path = workspace / "pairs-video.txt"
+    # One pairs file per pairing mode: the matches file is named after it, so
+    # the two modes never share (or overwrite) each other's matches.
+    pairs_path = workspace / ("pairs-video.txt" if args.pairing == "sequential" else "pairs-exhaustive.txt")
+    # The pairs the existing reconstruction was built from, if any.
+    pairs_used_path = sfm_dir / "pairs.txt"
 
     if args.image_list is not None:
         image_names = read_image_list(args.image_list)
@@ -286,24 +314,29 @@ def main() -> None:
 
     long_range_steps = parse_long_range_steps(args.long_range_steps)
 
-    num_pairs = write_pairs_video_sequence(
-        image_names=image_names,
-        output_path=pairs_path,
-        window_size=args.window_size,
-        long_range_steps=long_range_steps,
-        quadratic=args.quadratic,
-    )
+    if args.pairing == "exhaustive":
+        num_pairs = write_pairs_exhaustive(image_names, pairs_path)
+    else:
+        num_pairs = write_pairs_video_sequence(
+            image_names=image_names,
+            output_path=pairs_path,
+            window_size=args.window_size,
+            long_range_steps=long_range_steps,
+            quadratic=args.quadratic,
+        )
 
     print("")
     print("=== HLoc Reconstruction Setup ===")
     print(f"Images            : {len(image_names)}")
+    print(f"Pairing           : {args.pairing}")
     print(f"Pairs             : {num_pairs}")
     print(f"Feature config    : {args.feature_conf}")
     print(f"Matcher config    : {args.matcher_conf}")
     print(f"Camera mode       : {args.camera_mode}")
-    print(f"Window size       : {args.window_size}")
-    print(f"Long-range steps  : {long_range_steps}")
-    print(f"Quadratic links   : {args.quadratic}")
+    if args.pairing == "sequential":
+        print(f"Window size       : {args.window_size}")
+        print(f"Long-range steps  : {long_range_steps}")
+        print(f"Quadratic links   : {args.quadratic}")
     print(f"Workspace         : {workspace}")
     print("=================================")
     print("")
@@ -321,7 +354,21 @@ def main() -> None:
 
     sfm_completed = (sfm_dir / "cameras.bin").exists() and (sfm_dir / "images.bin").exists() and (sfm_dir / "points3D.bin").exists()
 
-    if sfm_completed and not args.overwrite:
+    # An existing reconstruction is reused only if it was built from the same
+    # pairs; otherwise a changed pairing setting would silently do nothing.
+    # Reconstructions that predate this record carry none: they were all
+    # sequential, so they are trusted for that mode.
+    if pairs_used_path.exists():
+        same_pairs = pairs_used_path.read_text() == pairs_path.read_text()
+    else:
+        same_pairs = args.pairing == "sequential"
+
+    if sfm_completed and not same_pairs and not args.overwrite:
+        print("\n[INFO] The existing reconstruction was built from different image pairs. Recomputing.")
+        print("[WARN] Results derived from it will be out of date once this finishes: 'render' notices")
+        print("[WARN] and retrains on its next run, 'dense' has to be run again by hand.")
+
+    if sfm_completed and same_pairs and not args.overwrite:
         print("\n[INFO] Found existing reconstruction results. Skipping HLoc features, matching, and SfM.")
         matches_path = workspace / f"{matcher_conf['output']}_{pairs_path.stem}.h5"
         features_path = features_dir
@@ -376,6 +423,8 @@ def main() -> None:
 
         if model is None:
             raise RuntimeError("HLoc reconstruction failed: no model was produced.")
+
+        shutil.copyfile(pairs_path, pairs_used_path)
 
     print("[4/4] SfM Done.")
 

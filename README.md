@@ -11,6 +11,7 @@ out, in three stages that can be run together or one at a time.
 | `keyframe` | Selects sharp, well-separated frames with SuperPoint + SuperGlue | video | `<project>/images/` |
 | `sfm` | HLoc sparse reconstruction (poses + point cloud), then COLMAP undistortion | `<project>/images/` | `<project>/sfm/undistorted/` |
 | `render` | Trains a Gaussian field and exports USD | `<project>/sfm/undistorted/` | `<project>/render/` |
+| `dense` | Optional: densifies the SfM point cloud for viewing and export | `<project>/sfm/undistorted/` | `<project>/dense/` |
 
 `<project>` is the directory passed as `--project`: every stage writes its
 results there and reads the previous stage's from there.
@@ -47,6 +48,8 @@ is enough. The host has to provide:
 │   ├── keyframe.py         # stage 1
 │   ├── sfm.py              # stage 2
 │   ├── render.py           # stage 3
+│   ├── dense.py            # optional stage: densify the SfM point cloud
+│   ├── viewer.py           # browse a project: key frames, point cloud, rendering
 │   ├── vgpu_patch.py       # vGPU allocator shim for a 3DGRUT tree
 │   ├── ppisp_report_patch.py  # stop 3DGRUT writing ppisp_report/
 │   ├── compare_renders.py  # score renders against the real images
@@ -75,11 +78,43 @@ Not in git: `.venv/`, `outputs/`, `.cache/`, `data/`, `videos/`.
 
 # pick the render algorithm without editing the config
 ./run.sh render --project outputs/clip --algorithm 3dgrt --mode replace
+
+# optional: a denser point cloud than SfM gives (needs only the sfm stage)
+./run.sh dense --project outputs/clip
+
+# look at the result
+./run.sh viewer --project outputs/clip
 ```
 
 Options: `--video`, `--images`, `--project`, `--config`, `--gpu` (default `0`),
 `--algorithm`, `--mode`, `--shell` for an interactive shell with the pipeline
 environment active. `./run.sh --help` for the full list.
+
+## Viewer
+
+```bash
+./run.sh viewer --project outputs/clip
+```
+
+Serves an interactive 3D view of the project at `http://localhost:8080` and
+opens it in the browser when a display is available. It shows whatever the
+project contains so far, so it is useful after any stage:
+
+| Layer | Needs | Shows |
+|---|---|---|
+| Key frames | `keyframe` | Each frame as a camera frustum at its SfM pose, with a preview in the side panel. Before `sfm` has run, a plain gallery. |
+| Point cloud | `sfm` | The sparse reconstruction, or the densified one once `dense` has run; switch between them under *Source*. |
+| Rendering | `render` | The trained field, rendered live from the browser camera with the newest checkpoint and its post-processing. |
+
+Click a frustum, or pick a frame and press *View from this key frame*, to stand
+exactly where that photo was taken: the rendering behind is then directly
+comparable with the photo in the side panel. Frusta the camera is standing
+inside are hidden while it is there, since their image planes would otherwise
+cover the view.
+
+`--port` changes the port. The viewer listens on `127.0.0.1` only; pass
+`--host 0.0.0.0` to open it from another machine, or forward the port over SSH.
+The rendering layer loads the checkpoint onto the GPU selected with `--gpu`.
 
 Results land in `<project>/render/<dataset>-<timestamp>/`:
 
@@ -88,6 +123,58 @@ ckpt_last.pt              trained model
 export_last_nurec.usdz    exported USD
 metrics.json              PSNR / SSIM / LPIPS
 ```
+
+## SfM pairing
+
+`sfm.pairing` chooses which images the sfm stage matches against each other:
+
+| Pairing | Matches | Use for |
+|---|---|---|
+| `sequential` (default) | Each image with its neighbours in file order: the next `window_size` images, those `long_range_steps` ahead, and (with `quadratic`) those 64, 128, … ahead. About N log N pairs. | Frames extracted from a video. |
+| `exhaustive` | Every image with every other. N·(N−1)/2 pairs. | Unordered image sets, and footage that returns to places it has already seen — sequential pairing links those only by chance. |
+
+```bash
+./run.sh sfm --project outputs/clip --pairing exhaustive
+```
+
+`--pairing` overrides the config for one run. Exhaustive pairing does not
+scale: 80 images are 3,160 pairs, 500 are about 125k, 2000 about 2M.
+
+An existing reconstruction is reused only when it was built from the same
+pairs, so changing the pairing (or the sequential window) on a finished project
+recomputes the reconstruction. `render` and `dense` results are then out of
+date: `render` notices and retrains on its next run, `dense` has to be run
+again by hand.
+
+## Dense point cloud
+
+```bash
+./run.sh dense --project outputs/clip
+```
+
+The sfm stage triangulates only SuperPoint keypoints, which is enough to pose
+the cameras but leaves a thin cloud. `dense` matches the key frames again with
+LoFTR — a detector-free matcher that finds correspondences on a regular grid —
+and triangulates those matches under the poses sfm already estimated. Poses
+are never re-estimated, so the result lines up with the sparse cloud and the
+rendering. It writes:
+
+```
+<project>/dense/points.ply    coloured point cloud
+<project>/dense/sparse/       the same points as a COLMAP model
+```
+
+This is *semi*-dense: on an 80-frame 720p capture it gives about 95k points
+against 17k from SfM, in under a minute. Textureless surfaces stay empty, and
+density is capped by image resolution, since LoFTR matches on a grid of 1/8
+the image size. It is not multi-view stereo; COLMAP's PatchMatch needs a
+CUDA build of COLMAP, which this pipeline does not use.
+
+The stage is not part of `all` and does not feed `render`. Settings are under
+`dense` in `config.yaml`: `num_matched` (images matched per image),
+`resize_max`, and the `min_track_length` / `max_reproj_error` filters applied
+to the PLY. Each image is paired with the images it shares the most sparse
+points with, so pairing does not depend on frame order.
 
 ## Render algorithms
 
@@ -98,8 +185,16 @@ metrics.json              PSNR / SSIM / LPIPS
 | `3dgut` | 3DGRUT rasterization (default) |
 | `3dgrt` | 3DGRUT OptiX ray tracing — for secondary rays (reflections, refraction) or non-pinhole cameras |
 
-`render.mode` controls reuse: `continue` (default) resumes from existing
-outputs, `replace` recomputes from the COLMAP dataset.
+`render.mode` controls reuse. `continue` (default) keeps the latest finished
+run if it was trained from the current SfM result with the current settings,
+and trains a new one otherwise — so after recomputing SfM or editing the
+config, `render` retrains by itself, and running it twice in a row does
+nothing the second time. `replace` always trains a new one. Runs are never
+overwritten: each lands in its own `<dataset>-<timestamp>/` directory.
+
+Neither mode resumes a run part-way. 3DGRUT writes `ckpt_last.pt` only when a
+run finishes, and a finished run cannot be trained further, because PPISP's
+closing distillation phase freezes the Gaussians and they are saved frozen.
 
 ### Post-processing
 
@@ -123,10 +218,9 @@ Set `method: null` for the previous behaviour (no post-processing);
 
 **PPISP cannot be added to a finished run.** Its optimizer and controller
 schedules span the whole `n_iterations` budget — the controller activates only
-after PPISP itself has taken `n_iterations - n_distillation_steps` steps — and
-a resume restores no PPISP state from a checkpoint that never had any. So
-`mode: continue` on a pre-PPISP checkpoint is refused rather than exporting an
-untrained ISP; use `mode: replace` or a fresh `--project`.
+after PPISP itself has taken `n_iterations - n_distillation_steps` steps — so
+switching `method` trains a new run from scratch rather than adapting the
+existing one.
 
 `spg-runtime` is the only integration mode reachable from this pipeline: the
 `nurec` exporter is constructed without config, so 3DGRUT's `export_usd.ppisp-*`

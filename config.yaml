@@ -10,6 +10,21 @@ keyframe:
   min_blur_score: 80
 
 sfm:
+  # Which images are matched against each other.
+  #
+  #   sequential  each image with its neighbours in file order: the next
+  #               `window_size` images, plus the images `long_range_steps`
+  #               ahead, plus (with `quadratic`) those 64, 128, ... ahead.
+  #               For frames extracted from a video. Grows as N log N.
+  #   exhaustive  every image with every other. For unordered image sets, and
+  #               for footage that returns to places it has already seen,
+  #               which sequential pairing links only by chance. Grows as
+  #               N*(N-1)/2: 500 images are ~125k pairs, 2000 are ~2M.
+  #
+  # Changing this on a project that already has a reconstruction recomputes it.
+  pairing: "sequential"
+
+  # Used by sequential pairing only.
   window_size: 8
   long_range_steps: "16,32"
   quadratic: true
@@ -18,13 +33,30 @@ sfm:
   camera_model: ""
   camera_params: ""
 
+# Optional stage: densify the SfM point cloud for viewing and export. It does
+# not feed the render stage.
+dense:
+  # Images each image is matched against (the ones it shares the most sparse
+  # points with). Matching time grows linearly with it.
+  num_matched: 8
+  # Longer image side LoFTR runs at. Larger images are shrunk to it; smaller
+  # ones are left alone, so footage below this size is matched as it is.
+  # LoFTR matches on a grid of 1/8 this resolution, which bounds the density.
+  resize_max: 1600
+  # Keep only points seen in at least this many images, with a mean
+  # reprojection error below this many pixels.
+  min_track_length: 3
+  max_reproj_error: 2.0
+
 render:
   # 3dgut      3DGRUT rasterization (default)
   # 3dgrt      3DGRUT OptiX ray tracing
   algorithm: "3dgut"
 
-  # continue  resume from the latest checkpoint under <project>/render
-  # replace   recompute from the COLMAP dataset
+  # continue  reuse the latest finished run under <project>/render if it was
+  #           trained from the current SfM result with the current settings;
+  #           otherwise train a new one
+  # replace   always train a new one
   mode: "continue"
 
   export_usd_format: "nurec"

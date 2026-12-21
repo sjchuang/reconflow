@@ -7,7 +7,9 @@
 #   keyframe   video            -> <project>/images/
 #   sfm        <project>/images/ -> <project>/sfm/undistorted/
 #   render     <project>/sfm/undistorted -> <project>/render/
+#   dense      <project>/sfm/undistorted -> <project>/dense/   (optional)
 #   all        keyframe + sfm + render (skips keyframe when --images is given)
+#   viewer     browse <project> in the browser: key frames, point cloud, rendering
 #
 # <project> is the directory given with --project. It holds everything a run
 # produces, and each stage looks there for the previous stage's result.
@@ -27,6 +29,10 @@ Stages:
   keyframe    Extract key frames from a video (SuperPoint + SuperGlue).
   sfm         HLoc + COLMAP sparse reconstruction, poses and undistortion.
   render      3DGRUT training and USD export.
+  dense       Densify the SfM point cloud (LoFTR matches triangulated under
+              the SfM poses). Optional: not part of 'all', needs only 'sfm'.
+  viewer      Open an interactive viewer on a project: key frames, the SfM
+              point cloud and the trained rendering, whichever exist so far.
 
 Options:
   -v, --video PATH     Input video. Required by 'keyframe', and by 'all'
@@ -40,6 +46,11 @@ Options:
                        Overrides render.algorithm in the config.
   -m, --mode M         Render mode: continue | replace.
                        Overrides render.mode in the config.
+      --pairing P      SfM image pairing: sequential | exhaustive.
+                       Overrides sfm.pairing in the config.
+      --port PORT      Viewer port (default: 8080).
+      --host ADDR      Viewer address (default: 127.0.0.1; use 0.0.0.0 to
+                       reach it from another machine).
       --shell          Open an interactive shell in the environment instead.
   -h, --help           Show this message.
 
@@ -47,6 +58,7 @@ Layout produced under --project:
   images/              key frames (keyframe stage, or a copy of --images)
   sfm/                 HLoc workspace; sfm/undistorted is the COLMAP dataset
   render/              3DGRUT checkpoints, renders and exported USD
+  dense/               densified point cloud: points.ply and its COLMAP model
 
 Examples:
   ./run.sh all      --video data/clip.mp4 --project runs/clip
@@ -55,6 +67,8 @@ Examples:
   ./run.sh sfm      --project runs/clip
   ./run.sh render   --project runs/clip
   ./run.sh render   --project runs/clip --algorithm 3dgrt --mode replace
+  ./run.sh dense    --project runs/clip
+  ./run.sh viewer   --project runs/clip
 EOF
   exit "${1:-1}"
 }
@@ -63,7 +77,7 @@ EOF
 
 STAGE="$1"; shift
 case "$STAGE" in
-  all|keyframe|sfm|render) ;;
+  all|keyframe|sfm|render|dense|viewer) ;;
   -h|--help) usage 0 ;;
   *) echo "Error: unknown stage '$STAGE'." >&2; usage 1 ;;
 esac
@@ -75,6 +89,9 @@ CONFIG="$REPO_ROOT/config.yaml"
 GPU="0"
 ALGORITHM=""
 MODE=""
+PAIRING=""
+PORT="8080"
+HOST="127.0.0.1"
 SHELL_MODE=0
 
 while [[ $# -gt 0 ]]; do
@@ -86,6 +103,9 @@ while [[ $# -gt 0 ]]; do
     -g|--gpu)     GPU="$2"; shift 2 ;;
     -a|--algorithm) ALGORITHM="$2"; shift 2 ;;
     -m|--mode)      MODE="$2"; shift 2 ;;
+    --pairing)    PAIRING="$2"; shift 2 ;;
+    --port)       PORT="$2"; shift 2 ;;
+    --host)       HOST="$2"; shift 2 ;;
     --shell)      SHELL_MODE=1; shift ;;
     -h|--help)    usage 0 ;;
     *) echo "Error: unknown argument '$1'." >&2; usage 1 ;;
@@ -136,6 +156,10 @@ esac
 [[ -n "$VIDEO"  ]] && VIDEO="$(realpath "$VIDEO")"
 [[ -n "$IMAGES" ]] && IMAGES="$(realpath "$IMAGES")"
 CONFIG="$(realpath "$CONFIG")"
+if [[ "$STAGE" == "viewer" && -n "$PROJECT" && ! -d "$PROJECT" ]]; then
+  echo "Error: project directory '$PROJECT' not found." >&2
+  exit 1
+fi
 if [[ -n "$PROJECT" ]]; then
   mkdir -p "$PROJECT"
   PROJECT="$(realpath "$PROJECT")"
@@ -171,6 +195,15 @@ if [[ "$SHELL_MODE" -eq 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Stage: viewer
+# ---------------------------------------------------------------------------
+# Reads no config and produces nothing, so it runs before the config is parsed
+# and replaces this shell: Ctrl-C stops the viewer and returns to the prompt.
+if [[ "$STAGE" == "viewer" ]]; then
+  exec python3 src/viewer.py --project "$PROJECT" --host "$HOST" --port "$PORT"
+fi
+
+# ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
 # Parsed up front so a bad config fails before any stage starts.
@@ -187,6 +220,7 @@ except Exception as e:
 kf = cfg.get("keyframe", {}) or {}
 sfm = cfg.get("sfm", {}) or {}
 rd = cfg.get("render", {}) or {}
+dn = cfg.get("dense", {}) or {}
 
 print(f"KF_MAX_FRAMES={kf.get('max_frames', 1500)}")
 print(f"KF_SAMPLE_STRIDE={kf.get('sample_stride', 8)}")
@@ -194,6 +228,7 @@ print(f"KF_MAX_MATCH_RATIO={kf.get('max_match_ratio', 0.35)}")
 print(f"KF_MIN_AVG_MOTION={kf.get('min_avg_motion', 20)}")
 print(f"KF_MIN_BLUR_SCORE={kf.get('min_blur_score', 80)}")
 
+print(f"SFM_PAIRING='{sfm.get('pairing', 'sequential')}'")
 print(f"SFM_WINDOW_SIZE={sfm.get('window_size', 8)}")
 print(f"SFM_LONG_RANGE='{sfm.get('long_range_steps', '16,32')}'")
 print(f"SFM_QUADRATIC={str(sfm.get('quadratic', True)).lower()}")
@@ -201,6 +236,11 @@ print(f"SFM_FEATURE_CONF='{sfm.get('feature_conf', 'superpoint_max')}'")
 print(f"SFM_MATCHER_CONF='{sfm.get('matcher_conf', 'superpoint+lightglue')}'")
 print(f"SFM_CAMERA_MODEL='{sfm.get('camera_model', '')}'")
 print(f"SFM_CAMERA_PARAMS='{sfm.get('camera_params', '')}'")
+
+print(f"DENSE_NUM_MATCHED={dn.get('num_matched', 8)}")
+print(f"DENSE_RESIZE_MAX={dn.get('resize_max', 1600)}")
+print(f"DENSE_MIN_TRACK_LENGTH={dn.get('min_track_length', 3)}")
+print(f"DENSE_MAX_REPROJ_ERROR={dn.get('max_reproj_error', 2.0)}")
 
 print(f"RENDER_ALGORITHM='{rd.get('algorithm', '3dgut')}'")
 print(f"RENDER_MODE='{rd.get('mode', 'continue')}'")
@@ -218,10 +258,15 @@ eval "$CFG_VARS"
 
 [[ -n "$ALGORITHM" ]] && RENDER_ALGORITHM="$ALGORITHM"
 [[ -n "$MODE" ]] && RENDER_MODE="$MODE"
+[[ -n "$PAIRING" ]] && SFM_PAIRING="$PAIRING"
 
 case "$RENDER_ALGORITHM" in
   3dgut|3dgrt) ;;
   *) echo "Error: unknown algorithm '$RENDER_ALGORITHM' (3dgut|3dgrt)." >&2; exit 1 ;;
+esac
+case "$SFM_PAIRING" in
+  sequential|exhaustive) ;;
+  *) echo "Error: unknown pairing '$SFM_PAIRING' (sequential|exhaustive)." >&2; exit 1 ;;
 esac
 case "$RENDER_MODE" in
   continue|replace) ;;
@@ -236,6 +281,7 @@ esac
 IMAGES_DIR="$PROJECT/images"
 SFM_DIR="$PROJECT/sfm"
 RENDER_DIR="$PROJECT/render"
+DENSE_DIR="$PROJECT/dense"
 UNDISTORTED_DIR="$SFM_DIR/undistorted"
 
 banner() {
@@ -292,13 +338,14 @@ stage_sfm() {
   fi
   echo "[sfm] using $n images from $src_images"
 
-  banner "[sfm] $src_images -> $UNDISTORTED_DIR"
+  banner "[sfm] $src_images -> $UNDISTORTED_DIR  (pairing=$SFM_PAIRING)"
 
   local cmd=(python3 src/sfm.py
     --images "$src_images"
     --workspace "$SFM_DIR"
     --feature-conf "$SFM_FEATURE_CONF"
     --matcher-conf "$SFM_MATCHER_CONF"
+    --pairing "$SFM_PAIRING"
     --window-size "$SFM_WINDOW_SIZE"
     --long-range-steps "$SFM_LONG_RANGE")
 
@@ -343,6 +390,26 @@ stage_render() {
 }
 
 # ---------------------------------------------------------------------------
+# Stage: dense
+# ---------------------------------------------------------------------------
+stage_dense() {
+  if [[ ! -d "$UNDISTORTED_DIR" ]]; then
+    echo "Error: COLMAP dataset '$UNDISTORTED_DIR' not found. Run the sfm stage first." >&2
+    exit 1
+  fi
+
+  banner "[dense] $UNDISTORTED_DIR -> $DENSE_DIR"
+
+  python3 src/dense.py \
+    --dataset "$UNDISTORTED_DIR" \
+    --output "$DENSE_DIR" \
+    --num-matched "$DENSE_NUM_MATCHED" \
+    --resize-max "$DENSE_RESIZE_MAX" \
+    --min-track-length "$DENSE_MIN_TRACK_LENGTH" \
+    --max-reproj-error "$DENSE_MAX_REPROJ_ERROR"
+}
+
+# ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
 case "$STAGE" in
@@ -355,6 +422,9 @@ case "$STAGE" in
     ;;
   render)
     stage_render
+    ;;
+  dense)
+    stage_dense
     ;;
   all)
     if [[ -n "$IMAGES" ]]; then
@@ -372,6 +442,7 @@ banner "Done. Project: $PROJECT"
 echo "  images   : $IMAGES_DIR"
 echo "  sfm      : $UNDISTORTED_DIR"
 echo "  render   : $RENDER_DIR"
+[[ -f "$DENSE_DIR/points.ply" ]] && echo "  dense    : $DENSE_DIR/points.ply"
 echo ""
 echo "Exported USD:"
 find "$RENDER_DIR" -name "*.usdz" -o -name "*.usd" -o -name "*.usda" 2>/dev/null | sed 's/^/  /' || true

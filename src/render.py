@@ -10,8 +10,13 @@ Algorithms:
     3dgrt      3DGRUT OptiX ray tracing
 
 Modes:
-    continue   resume from the latest checkpoint under --output
-    replace    recompute from the COLMAP dataset
+    continue   reuse the latest finished run if it was trained from this
+               dataset with these settings; otherwise train a new one
+    replace    always train a new one
+
+Neither mode resumes a run part-way. 3DGRUT writes ckpt_last.pt only when a
+run finishes, and a finished run cannot be trained further: PPISP's closing
+distillation phase freezes the Gaussians, and they are saved frozen.
 
 Post-processing:
     ppisp      Physically-Plausible ISP -- per-frame exposure, per-camera
@@ -36,9 +41,12 @@ Example:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import pickle
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -51,6 +59,9 @@ ALGORITHM_CONFIGS = {
     "3dgrt": "apps/colmap_3dgrt.yaml",
 }
 
+# Written next to ckpt_last.pt once a run finishes: what it was trained from.
+RUN_RECORD = "reconflow_run.json"
+
 
 def latest_checkpoint(output: Path) -> Path | None:
     """Most recent ckpt_last.pt from a previous 3DGRUT run under `output`."""
@@ -60,6 +71,37 @@ def latest_checkpoint(output: Path) -> Path | None:
         reverse=True,
     )
     return candidates[0] if candidates else None
+
+
+def dataset_fingerprint(dataset: Path) -> str:
+    """Identifies the reconstruction a run is trained from.
+
+    Hashes the COLMAP model (poses, intrinsics, points) and the image list.
+    Re-running the sfm stage without changing its result reproduces the same
+    bytes, so only a recomputed reconstruction changes the fingerprint.
+    """
+    digest = hashlib.sha1()
+    for name in ("cameras.bin", "images.bin", "points3D.bin"):
+        digest.update(name.encode())
+        with open(dataset / "sparse" / "0" / name, "rb") as f:
+            while chunk := f.read(1 << 20):
+                digest.update(chunk)
+    for image in sorted((dataset / "images").iterdir()):
+        digest.update(f"{image.name}:{image.stat().st_size}".encode())
+    return digest.hexdigest()
+
+
+def find_finished_run(output: Path, request: dict) -> Path | None:
+    """Newest finished run under `output` that was trained from `request`."""
+    checkpoints = sorted(output.glob("*/ckpt_last.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for checkpoint in checkpoints:
+        record = checkpoint.parent / RUN_RECORD
+        try:
+            if json.loads(record.read_text()) == request:
+                return checkpoint.parent
+        except (OSError, ValueError):
+            continue  # no record: a run this cannot vouch for
+    return None
 
 
 class _Opaque:
@@ -161,8 +203,9 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
         type=str,
         default="continue",
         choices=["continue", "replace"],
-        help="continue: reuse existing outputs where possible. "
-             "replace: recompute from the COLMAP dataset.",
+        help="continue: reuse the latest finished run if it was trained from this "
+             "dataset with these settings, otherwise train a new one. "
+             "replace: always train a new one.",
     )
     parser.add_argument(
         "--config-name",
@@ -210,7 +253,8 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
         "--resume",
         type=Path,
         default=None,
-        help="Resume from an existing ckpt_last.pt instead of training from scratch.",
+        help="Continue training from an intermediate checkpoint such as ckpt_7000.pt. "
+             "A finished run (ckpt_last.pt) cannot be trained further.",
     )
     parser.add_argument(
         "--n-iterations",
@@ -274,37 +318,6 @@ def main() -> int:
         cmd.append(f"post_processing.use_controller={str(not args.no_ppisp_controller).lower()}")
         cmd.append(f"post_processing.n_distillation_steps={args.distillation_steps}")
 
-    resume = args.resume
-    if resume is None and args.mode == "continue":
-        # Pick up where a previous run of this algorithm left off.
-        resume = latest_checkpoint(output)
-        if resume is not None:
-            print(f"[render] mode=continue: resuming from {resume}")
-    # PPISP cannot be bolted onto a field that has already finished training.
-    # Its optimizer and controller schedules are keyed to the whole
-    # n_iterations budget — the controller only activates once PPISP itself has
-    # taken `n_iterations - n_distillation_steps` steps — and a resume restores
-    # no PPISP state from a checkpoint that never had any. Resuming a finished
-    # non-PPISP run would therefore train PPISP for few or zero steps and
-    # export untrained ISP parameters (and untrained controller weights) into
-    # the USD, which looks worse than exporting none at all.
-    if resume is not None and ppisp and not checkpoint_has_ppisp(resume):
-        print(
-            f"Error: {resume} was trained without PPISP, so it cannot be resumed "
-            "with\npost_processing.method=ppisp — the ISP would be exported "
-            "untrained.\n\nPick one:\n"
-            "  - render.mode: replace                     train this scene from "
-            "scratch with PPISP\n"
-            "  - render.post_processing.method: null      keep resuming, no PPISP\n"
-            "  - --project <fresh dir>                    leave the existing run "
-            "alone",
-            file=sys.stderr,
-        )
-        return 1
-
-    if resume is not None:
-        cmd.append(f"resume={resume.resolve()}")
-
     if args.n_iterations is not None:
         cmd.append(f"n_iterations={args.n_iterations}")
 
@@ -312,6 +325,41 @@ def main() -> int:
     if passthrough and passthrough[0] == "--":
         passthrough = passthrough[1:]
     cmd += passthrough
+
+    # What this run is trained from: the reconstruction and every setting,
+    # leaving out the two paths, which say where and not what.
+    request = {
+        "dataset": dataset_fingerprint(dataset),
+        "settings": [arg for arg in cmd[2:] if not arg.startswith(("path=", "out_dir="))],
+    }
+
+    resume = args.resume
+    if resume is None and args.mode == "continue":
+        finished = find_finished_run(output, request)
+        if finished is not None:
+            print(f"[render] mode=continue: {finished} was already trained from this")
+            print("[render] dataset with these settings. Nothing to do; use mode 'replace' to retrain.")
+            return 0
+        if latest_checkpoint(output) is not None:
+            print("[render] mode=continue: no earlier run matches this dataset and these settings")
+            print("[render] (the reconstruction or the config changed since). Training a new one.")
+
+    # PPISP cannot be bolted onto a field trained without it. Its optimizer and
+    # controller schedules are keyed to the whole n_iterations budget, and a
+    # resume restores no PPISP state from a checkpoint that never had any, so
+    # the USD would carry an untrained ISP, which looks worse than none.
+    if resume is not None and ppisp and not checkpoint_has_ppisp(resume):
+        print(
+            f"Error: {resume} was trained without PPISP, so it cannot be resumed "
+            "with\npost_processing.method=ppisp — the ISP would be exported "
+            "untrained.\nResume it with --post-processing null, or train from "
+            "scratch without --resume.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if resume is not None:
+        cmd.append(f"resume={resume.resolve()}")
 
     print("")
     print("=== 3DGRUT Render Setup ===")
@@ -329,7 +377,16 @@ def main() -> int:
     if args.dry_run:
         return 0
 
-    return subprocess.run(cmd).returncode
+    started = time.time()
+    returncode = subprocess.run(cmd).returncode
+
+    # Vouch for the run only if it finished, and only for a run trained from
+    # scratch: a resumed one also carries whatever its checkpoint was built on.
+    checkpoint = latest_checkpoint(output)
+    if returncode == 0 and resume is None and checkpoint is not None and checkpoint.stat().st_mtime >= started:
+        (checkpoint.parent / RUN_RECORD).write_text(json.dumps(request, indent=2) + "\n")
+
+    return returncode
 
 
 if __name__ == "__main__":
