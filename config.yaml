@@ -33,6 +33,20 @@ sfm:
   camera_model: ""
   camera_params: ""
 
+  # Real-world scale from an AprilTag in the footage. SfM alone leaves the
+  # scale arbitrary; with the tag's size given here, the reconstruction (and
+  # everything built on it: rendering, USD, dense cloud) is in metres.
+  #
+  # tag_size is the side of the tag's black square in metres, measured on the
+  # print, without the white margin. 0 turns scaling off. If several tags are
+  # visible they must all be this size.
+  #
+  # Measure it with a ruler rather than trusting the size a tag PDF is labelled
+  # with: that often includes the white margin (a "200 mm" 36h11 tag then has
+  # a 160 mm black square), and printers shrink pages to fit.
+  tag_size: 0
+  tag_family: "36h11"   # 16h5 | 25h9 | 36h10 | 36h11
+
 # Optional stage: densify the SfM point cloud for viewing and export. It does
 # not feed the render stage.
 dense:

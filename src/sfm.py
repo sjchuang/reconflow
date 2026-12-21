@@ -25,6 +25,8 @@ Example:
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import shutil
 from pathlib import Path
 from typing import List, Sequence
@@ -97,6 +99,22 @@ def parse_args() -> argparse.Namespace:
         "--quadratic",
         action="store_true",
         help="Also add powers-of-two offsets to bridge larger motions."
+    )
+
+    parser.add_argument(
+        "--tag-size",
+        type=float,
+        default=0.0,
+        help="Side of the black square of the AprilTag in the images, in metres. "
+             "The undistorted reconstruction is scaled so that one unit is one "
+             "metre. 0 leaves the scale arbitrary."
+    )
+    parser.add_argument(
+        "--tag-family",
+        type=str,
+        default="36h11",
+        choices=["16h5", "25h9", "36h10", "36h11"],
+        help="AprilTag family to look for."
     )
 
     parser.add_argument(
@@ -272,11 +290,43 @@ def run_undistortion(image_dir: Path, sfm_dir: Path, output_dir: Path) -> None:
     print(f"[OK] Undistorted images and model saved to: {output_dir}")
 
 
+def apply_metric_scale(workspace: Path, undistorted_dir: Path, tag_size: float, tag_family: str,
+                       had_dataset: bool) -> None:
+    """Scale the freshly undistorted model to metres, and keep a record of it.
+
+    The record, <workspace>/scale.json, is there only while the dataset next
+    to it is scaled, so it also tells the scale of the dataset it replaces.
+    """
+    from metric_scale import scale_to_tag
+
+    record_path = workspace / "scale.json"
+    previous = json.loads(record_path.read_text())["scale"] if record_path.exists() else None
+    # Removed first: if the measurement fails, the dataset is left unscaled.
+    record_path.unlink(missing_ok=True)
+
+    scale = None
+    if tag_size > 0.0:
+        record = scale_to_tag(undistorted_dir, tag_size, tag_family)
+        record_path.write_text(json.dumps(record, indent=2) + "\n")
+        scale = record["scale"]
+
+    unchanged = (previous is None and scale is None) or (
+        previous is not None and scale is not None and math.isclose(previous, scale, rel_tol=1e-9)
+    )
+    if had_dataset and not unchanged:
+        print("[WARN] The scale of the reconstruction changed. Results derived from it are out of date:")
+        print("[WARN] 'render' notices and retrains on its next run, 'dense' has to be run again by hand.")
+
+
 def main() -> None:
     args = parse_args()
 
     if not args.images.exists():
         raise FileNotFoundError(f"Image directory does not exist: {args.images}")
+    if args.tag_size < 0.0:
+        raise ValueError(f"--tag-size must not be negative, got {args.tag_size}.")
+    if args.tag_size > 0.0 and args.no_undistort:
+        raise ValueError("--tag-size scales the undistorted dataset and cannot be combined with --no-undistort.")
 
     try:
         import pycolmap
@@ -333,6 +383,7 @@ def main() -> None:
     print(f"Feature config    : {args.feature_conf}")
     print(f"Matcher config    : {args.matcher_conf}")
     print(f"Camera mode       : {args.camera_mode}")
+    print("Metric scale      : " + (f"AprilTag {args.tag_family}, {args.tag_size} m" if args.tag_size > 0.0 else "off"))
     if args.pairing == "sequential":
         print(f"Window size       : {args.window_size}")
         print(f"Long-range steps  : {long_range_steps}")
@@ -439,7 +490,9 @@ def main() -> None:
 
     if not args.no_undistort:
         undistorted_dir = workspace / "undistorted"
+        had_dataset = (undistorted_dir / "sparse" / "0" / "images.bin").exists()
         run_undistortion(args.images, sfm_dir, undistorted_dir)
+        apply_metric_scale(workspace, undistorted_dir, args.tag_size, args.tag_family, had_dataset)
         print("\nNext suggested step:")
         print("  Proceed to 3D Gaussian Splatting training with the undistorted dataset:")
         print(f"  {undistorted_dir}")

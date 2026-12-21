@@ -48,6 +48,9 @@ Options:
                        Overrides render.mode in the config.
       --pairing P      SfM image pairing: sequential | exhaustive.
                        Overrides sfm.pairing in the config.
+      --tag-size M     Side, in metres, of the AprilTag in the footage: the
+                       sfm stage scales the reconstruction to metres with it.
+                       0 leaves the scale arbitrary. Overrides sfm.tag_size.
       --port PORT      Viewer port (default: 8080).
       --host ADDR      Viewer address (default: 127.0.0.1; use 0.0.0.0 to
                        reach it from another machine).
@@ -90,6 +93,7 @@ GPU="0"
 ALGORITHM=""
 MODE=""
 PAIRING=""
+TAG_SIZE=""
 PORT="8080"
 HOST="127.0.0.1"
 SHELL_MODE=0
@@ -104,6 +108,7 @@ while [[ $# -gt 0 ]]; do
     -a|--algorithm) ALGORITHM="$2"; shift 2 ;;
     -m|--mode)      MODE="$2"; shift 2 ;;
     --pairing)    PAIRING="$2"; shift 2 ;;
+    --tag-size)   TAG_SIZE="$2"; shift 2 ;;
     --port)       PORT="$2"; shift 2 ;;
     --host)       HOST="$2"; shift 2 ;;
     --shell)      SHELL_MODE=1; shift ;;
@@ -229,6 +234,8 @@ print(f"KF_MIN_AVG_MOTION={kf.get('min_avg_motion', 20)}")
 print(f"KF_MIN_BLUR_SCORE={kf.get('min_blur_score', 80)}")
 
 print(f"SFM_PAIRING='{sfm.get('pairing', 'sequential')}'")
+print(f"SFM_TAG_SIZE='{sfm.get('tag_size', 0) or 0}'")
+print(f"SFM_TAG_FAMILY='{sfm.get('tag_family', '36h11')}'")
 print(f"SFM_WINDOW_SIZE={sfm.get('window_size', 8)}")
 print(f"SFM_LONG_RANGE='{sfm.get('long_range_steps', '16,32')}'")
 print(f"SFM_QUADRATIC={str(sfm.get('quadratic', True)).lower()}")
@@ -259,6 +266,7 @@ eval "$CFG_VARS"
 [[ -n "$ALGORITHM" ]] && RENDER_ALGORITHM="$ALGORITHM"
 [[ -n "$MODE" ]] && RENDER_MODE="$MODE"
 [[ -n "$PAIRING" ]] && SFM_PAIRING="$PAIRING"
+[[ -n "$TAG_SIZE" ]] && SFM_TAG_SIZE="$TAG_SIZE"
 
 case "$RENDER_ALGORITHM" in
   3dgut|3dgrt) ;;
@@ -347,7 +355,9 @@ stage_sfm() {
     --matcher-conf "$SFM_MATCHER_CONF"
     --pairing "$SFM_PAIRING"
     --window-size "$SFM_WINDOW_SIZE"
-    --long-range-steps "$SFM_LONG_RANGE")
+    --long-range-steps "$SFM_LONG_RANGE"
+    --tag-size "$SFM_TAG_SIZE"
+    --tag-family "$SFM_TAG_FAMILY")
 
   [[ "$SFM_QUADRATIC" == "true" ]] && cmd+=(--quadratic)
   [[ -n "$SFM_CAMERA_MODEL"  && "$SFM_CAMERA_MODEL"  != "None" ]] && cmd+=(--camera-model "$SFM_CAMERA_MODEL")

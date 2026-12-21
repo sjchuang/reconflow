@@ -48,6 +48,7 @@ is enough. The host has to provide:
 │   ├── keyframe.py         # stage 1
 │   ├── sfm.py              # stage 2
 │   ├── render.py           # stage 3
+│   ├── metric_scale.py     # scale a reconstruction to metres from an AprilTag
 │   ├── dense.py            # optional stage: densify the SfM point cloud
 │   ├── viewer.py           # browse a project: key frames, point cloud, rendering
 │   ├── vgpu_patch.py       # vGPU allocator shim for a 3DGRUT tree
@@ -145,6 +146,45 @@ pairs, so changing the pairing (or the sequential window) on a finished project
 recomputes the reconstruction. `render` and `dense` results are then out of
 date: `render` notices and retrains on its next run, `dense` has to be run
 again by hand.
+
+## Metric scale
+
+SfM recovers a scene only up to an unknown scale factor. An AprilTag of known
+size in the footage fixes it:
+
+```bash
+./run.sh sfm --project outputs/clip --tag-size 0.10
+```
+
+`--tag-size` (or `sfm.tag_size` in the config) is the side of the tag's black
+square in metres, measured on the print, without the white margin. The sfm
+stage then finds the tag in every image that shows it, triangulates its four
+corners with the SfM camera poses, and scales the undistorted reconstruction
+so that one unit is one metre. Everything built on it follows: the rendering,
+the exported USD (which declares `metersPerUnit = 1` either way), the dense
+point cloud.
+
+- Measure the black square with a ruler rather than trusting the size a tag
+  PDF is labelled with. That size often includes the white margin — a 36h11 tag
+  labelled 200 mm then has a 160 mm black square — and printers shrink pages to
+  fit the printable area.
+- The tag has to be visible in at least two images taken from clearly
+  different positions; a handful, from different sides, is better. It has to
+  lie still and flat.
+- `sfm.tag_family` selects the family (`36h11` by default). If several tags are
+  visible they must all be the same size.
+- The stage prints, and writes to `sfm/scale.json`, how well the measurement
+  agrees with itself: how much the tag's sides differ from one another, and how
+  far the result moves when any one image is left out. A few percent there is a
+  few percent of scale error.
+- If no tag can be measured, the stage fails instead of passing an unscaled
+  reconstruction for a metric one.
+
+Only the scale is set; the origin and orientation of the world stay where SfM
+put them. Scaling is redone on every `sfm` run, without recomputing the
+reconstruction, so the tag size can be set or corrected on a finished project.
+As after a change of pairing, `render` then retrains on its next run and
+`dense` has to be run again by hand.
 
 ## Dense point cloud
 
